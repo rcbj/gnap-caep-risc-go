@@ -17,6 +17,12 @@ in the demo image, as the invoking user, and the client is registered by
 the host. The demo runs in its own image. Do not bind port 3000, 8081, or
 18481 to 18495.
 
+`--pep` (or LIVE_PEP=1, true, or yes) passes `--pep central` to the install
+script and, after the image listing check, mounts generated/pep-key.pem at
+/app/demo/generated/pep-key.pem. After sign-in, live-status pep.mode must be
+central. The credential-change and session-revoked checks still run. The
+nightly workflow runs this script without `--pep`.
+
 IYA_STS_URL, when set, uses an iya-sts that is already running and does not
 stop it. This script never removes iya-sts-live-main, iya-sts-live-probe, or a
 container whose name starts with sts. Otherwise it clones main (or builds
@@ -666,22 +672,26 @@ def generate_key(image, demo_dir):
     docker("run", "--rm", *as_me(), "-v", f"{demo_dir}:/work", image, "sh", "-c", script)
 
 
-def configure_demo(config, sts_origin, demo_origin, demo_port, username, password, secret):
+def configure_demo(config, sts_origin, demo_origin, demo_port, username, password, secret, pep=False):
     """The install script, with the host's python3 (standard library only): it registers the demo
-    and writes the listener CA trust chain to the file tlsCa names. Secrets go through the environment."""
+    and writes the listener CA trust chain to the file tlsCa names. Secrets go through the environment.
+    pep passes --pep central. The client key already exists; generate-key does not need a pep section."""
     env = os.environ.copy()
     env["ADMIN_API_CLIENT_SECRET"] = secret
     env[PROFILE["password_env"]] = password
     env["PUBLIC_URL"] = demo_origin
     env["PORT"] = str(demo_port)
+    command = [
+        *PROFILE["configure"],
+        "--config", str(config),
+        "--idp", sts_origin,
+        "--public-url", demo_origin,
+        "--test-user", username,
+    ]
+    if pep:
+        command.extend(["--pep", "central"])
     completed = run(
-        [
-            *PROFILE["configure"],
-            "--config", str(config),
-            "--idp", sts_origin,
-            "--public-url", demo_origin,
-            "--test-user", username,
-        ],
+        command,
         cwd=str(ROOT),
         env=env,
         capture_output=True,
@@ -692,7 +702,15 @@ def configure_demo(config, sts_origin, demo_origin, demo_port, username, passwor
         print(completed.stderr, file=sys.stderr, flush=True)
 
 
+def pep_requested(argv):
+    """--pep, or LIVE_PEP set to 1, true, or yes."""
+    if "--pep" in argv:
+        return True
+    return os.environ.get("LIVE_PEP", "") in ("1", "true", "yes")
+
+
 def main():
+    pep = pep_requested(sys.argv[1:])
     sts_port = int(os.environ.get("LIVE_STS_PORT") or 18560)
     demo_port = int(os.environ.get("LIVE_DEMO_PORT") or 18660)
     sts_given = bool(os.environ.get("IYA_STS_URL", "").strip())
@@ -726,8 +744,9 @@ def main():
         # the chain does not exist yet, and the build succeeds without it.
         docker("build", "-t", image, str(context))
         generate_key(image, config.parent)
-        # The install script writes tlsCa's file.
-        configure_demo(config, sts_origin, demo_origin, demo_port, username, password, secret)
+        # The install script writes tlsCa's file. --pep also writes the PEP key
+        # beside the configuration; the image listing below still expects only the chain.
+        configure_demo(config, sts_origin, demo_origin, demo_port, username, password, secret, pep)
         if "BEGIN CERTIFICATE" not in (ca_file.read_text(encoding="utf-8") if ca_file.exists() else ""):
             raise RuntimeError(f"the install script did not write tlsCa's file {tls_ca}")
         # THEN the demo image, which carries the chain from build time and no key.
@@ -740,11 +759,19 @@ def main():
         if listed != [Path(tls_ca).name]:
             raise RuntimeError(f"the demo image's /app/demo/generated holds {listed}, not only the trust chain")
         print(f"the demo image carries the {chain_count}-certificate chain at /app/demo/{tls_ca}, and no key", flush=True)
+        pep_key = generated_dir / "pep-key.pem"
+        if pep and not pep_key.is_file():
+            raise RuntimeError("the install script did not write generated/pep-key.pem")
         docker_rm(demo_name)
-        docker(
-            "run", "-d", "--name", demo_name, "--network", "host", *as_me(),
+        mounts = [
             "-v", f"{generated_dir / 'client.key'}:/app/demo/generated/client.key:ro",
             "-v", f"{generated_dir / 'client.crt'}:/app/demo/generated/client.crt:ro",
+        ]
+        if pep:
+            mounts.extend(["-v", f"{pep_key}:/app/demo/generated/pep-key.pem:ro"])
+        docker(
+            "run", "-d", "--name", demo_name, "--network", "host", *as_me(),
+            *mounts,
             "-e", f"PORT={demo_port}",
             "-e", f"PUBLIC_URL={demo_origin}",
             "-e", "TLS_CA_REFRESH=0",
@@ -781,6 +808,10 @@ def main():
             "a signed-in demo polling its stream",
         )
         print(f"signed in as {signed_in.get('subject')}; {signed_in.get('receiver')}", flush=True)
+        if pep:
+            mode = (signed_in.get("pep") or {}).get("mode")
+            if mode != "central":
+                raise RuntimeError(f"live-status pep.mode is {mode!r}, not central")
         token = mint_admin(client, sts_origin, secret)
         session_id = session_id_for(client, sts_origin, token, username)
         emit(client, sts_origin, token, session_id, "credential-change")

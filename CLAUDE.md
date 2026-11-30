@@ -16,11 +16,11 @@ done, err := client.FinishRedirect(query, []string{started.Pending.ID})
 docker build --target test .
 ```
 
-The `test` stage runs `go test ./...` in `golang:1.27`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite.
+The `test` stage and the demo `build` stage each download modules (`COPY go.mod go.sum`, `GOPROXY=https://proxy.golang.org,direct`, `go mod download`), including `github.com/rcbj/iya-pep-go`. The `test` stage then runs `go test ./...` in `golang:1.27`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final stage stays `debian:bookworm-slim` and installs openssl.
 
 Tests use an in-process stub on 127.0.0.1. They do not need a live authorization server.
 
-`python3 scripts/live_iya_sts.py` is the live half. It starts iya-sts unless `IYA_STS_URL` names one that is already running; `IYA_STS_IMAGE` starts a fresh container from that image instead of cloning and building `main`. iya-sts runs in memory mode with clustering and request workers off, published on `127.0.0.1:LIVE_STS_PORT` (default 18560). The script makes the client key and self-signed certificate with openssl in the demo image as the invoking user, runs the install script `scripts/configure_iya_sts.py` on the host (standard library only) against a scratch copy of the checkout, which writes the `tlsCa` chain, THEN builds the demo image (which carries it) and checks it holds the chain and no key, runs it on `LIVE_DEMO_PORT` (default 18660) with host networking, only the client key and certificate mounted, no CA mount and `TLS_CA_REFRESH=0`, signs in through `/authn-api`, emits credential-change and then session-revoked, and checks both on `GET /live-status`. Use a fresh iya-sts for every run: a second registration of the same application keeps the old key, and the grant then fails. It never binds port 3000 or 8081, or 18481 to 18495. `.github/workflows/nightly.yml` runs the unit suite and this script at 07:14 UTC (`14 7 * * *`) and on demand. Do not add a schedule to `tests.yml`.
+`python3 scripts/live_iya_sts.py` is the live half. It starts iya-sts unless `IYA_STS_URL` names one that is already running; `IYA_STS_IMAGE` starts a fresh container from that image instead of cloning and building `main`. iya-sts runs in memory mode with clustering and request workers off, published on `127.0.0.1:LIVE_STS_PORT` (default 18560). The script makes the client key and self-signed certificate with openssl in the demo image as the invoking user, runs the install script `scripts/configure_iya_sts.py` on the host (standard library only) against a scratch copy of the checkout, which writes the `tlsCa` chain, THEN builds the demo image (which carries it) and checks it holds the chain and no key, runs it on `LIVE_DEMO_PORT` (default 18660) with host networking, only the client key and certificate mounted, no CA mount and `TLS_CA_REFRESH=0`, signs in through `/authn-api`, emits credential-change and then session-revoked, and checks both on `GET /live-status`. `--pep` or `LIVE_PEP` of `1`, `true`, or `yes` passes `--pep central`, mounts `generated/pep-key.pem` after that listing check, and requires `pep.mode` `central` on the signed-in status. The credential-change and session-revoked checks stay. Use a fresh iya-sts for every run: a second registration of the same application keeps the old key, and the grant then fails. It never binds port 3000 or 8081, or 18481 to 18495. `.github/workflows/nightly.yml` runs the unit suite and this script without `--pep` at 07:14 UTC (`14 7 * * *`) and on demand. Do not add a schedule to `tests.yml`.
 
 The mtls proof answers every CertificateRequest with the configured certificate (`GetClientCertificate` in `http.go`). iya-sts names only its own CA there, and `tls.Config.Certificates` would then send no certificate at all, because the registered certificate is self-signed. `http_test.go` holds that.
 
@@ -42,8 +42,8 @@ The live driver logs each sign-in request by a fixed label, never its URL, and p
 
 ## Layout
 
-- package `gnap` the client, key proofs (mtls, httpsig, jwsd), and one poll stream
-- `*_test.go` config, subject, client, the mutual TLS client certificate, the Shared Signals receiver, and `trust_chain_test.go` (the install script writes the whole chain to `tlsCa`'s path; the library trusts it, checks the host name, and refuses a foreign leaf)
+- package `gnap` the client, key proofs (mtls, httpsig, jwsd), one poll stream, and `pep.go` (the embedded PEP over `github.com/rcbj/iya-pep-go`)
+- `*_test.go` config, subject, client, the mutual TLS client certificate, the Shared Signals receiver, `pep_test.go`, and `trust_chain_test.go` (the install script writes the whole chain to `tlsCa`'s path; the library trusts it, checks the host name, and refuses a foreign leaf)
 - `cmd/demo` the HTTP demo; `demo/gnap.json` the sample configuration
 - `scripts/configure_iya_sts.py` registers the app and writes the `tlsCa` chain; `scripts/trust_chain.py` holds `save_trust_chain()` and refreshes that file; `scripts/redirects.py` supports it; `scripts/live_iya_sts.py` is the live sign-in
 
@@ -54,6 +54,22 @@ The live driver logs each sign-in request by a fixed label, never its URL, and p
 ## Signals
 
 Omitted or `true` keeps CAEP and RISC on, and the resolved configuration omits `signals`. `false` does not start the receiver, does not require transmitter metadata, drops `ssf.read` and `ssf.manage`, and is kept on the resolved configuration. Anything else returns `signals must be true or false`.
+
+`ssf.addSubjects` defaults to true on `Config`, beside `SSF`, not inside it. It is read only when signals are on and a transmitter is set. A non-boolean value returns `ssf.addSubjects must be true or false`.
+
+## Embedded PEP
+
+`docs/remote-pep.md`. A `pep` object is built by `buildPep` during `Resolve` (`pep.Create` loads the key and does not dial) and started by `New` and `FromFile`. No section leaves `Config.Pep` nil, and `Decide` answers unavailable. `DefaultPDPURL` is the grant endpoint's realm, never `idTokenIssuer`. `sameInstanceKey` compares `ClientKey.PrivatePEM` with `Pep.KeyThumbprint` through `pep.PEMThumbprint`. A thumbprint the function cannot make does not refuse. The same key returns `SameKeyMessage` with code `config`.
+
+`Decision.HTTPStatus` is 200 only for a permit. Every PEP failure the demo shows is 403. Signed-out pages are 401 before `DecideGrant`. `MakeAccess` is `pep.Access.Of`. `SubjectFor` prefers a non-empty account uid, then the `username` claim, then `preferred_username`, then `sub`. Claims are the assertion's map, with `acr` and `amr` filled from the person when the assertion omitted them.
+
+`WantsEvents` is local mode or `permitCacheMs` above zero. `UsePep` then appends the policy event to a copy of the receiver's events, notes `requested` or `excluded` (an absent delivered list, then an absent requested list, counts as carried), and `SetEventStream`s it. `down` does not replace that remembered state. A later good poll restores it. `Stop` notes `down` after the loop has finished. A reused stream is `PATCH`ed only when a requested or delivered list is present and missing an event. A refused patch keeps the old stream.
+
+Add Subject and Remove Subject follow `Config.AddSubjects` (default true). The application opaque subject is added at start, after the stream is noted and the poll endpoint exists, and is never removed. The person is added at `Track` and removed from `Untrack` and from an ending event only when no remaining tracked sign-in maps to that subject. A refusal is one warning (the format, "a signed-in person", "the application its PEP hears about", or "a signed-out person", the stream id, and the status) and does not fail sign-in. There is no retry and no subject identifier in the log.
+
+`scripts/configure_iya_sts.py --pep` writes the section, the service account, the key at `generated/pep-key.pem` (mode 0600, CN the PEP name), the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy. `issue_client_certificate` still runs for `keyProof` `mtls` when `gnap.mtlsTrust` is `pki` or `auto` in product mode. Only `define-person-attribute` uses `admin:read admin:security`. The client key can be generated before `--pep`. A configuration without a pep section still loads.
+
+The demo serves `GET /attribute-protected`, `GET /orders/<id>` as read, and `POST /orders/<id>` as write. Any other method is 404. Nav links are on the signed-in shell when a PEP is configured. `GET /live-status` adds `pep` from `StatusView` when one is configured. `GET /pep-status` is 401 JSON when signed out.
 
 ## License
 

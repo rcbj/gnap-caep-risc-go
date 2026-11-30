@@ -127,6 +127,24 @@ func (d *demoServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.logout(w, r)
 	case path == "/gnap/push" && r.Method == http.MethodPost:
 		d.push(w, r)
+	case path == "/pep-status" && r.Method == http.MethodGet:
+		d.pepStatus(w, r)
+	case path == "/attribute-protected" && r.Method == http.MethodGet:
+		d.protected(w, r, "read", "attribute-protected", "")
+	case strings.HasPrefix(path, "/orders/"):
+		orderID := strings.TrimPrefix(path, "/orders/")
+		if orderID == "" || strings.Contains(orderID, "/") {
+			d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			d.protected(w, r, "read", "order", orderID)
+		case http.MethodPost:
+			d.protected(w, r, "write", "order", orderID)
+		default:
+			d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
+		}
 	default:
 		d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
 	}
@@ -156,6 +174,57 @@ func (d *demoServer) html(w http.ResponseWriter, status int, title, body string,
 	}
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, page)
+}
+
+func (d *demoServer) shell(w http.ResponseWriter, status int, title, body, who string, headers map[string][]string) {
+	links := `<a href="/">Demo home</a>`
+	if d.pepOn() {
+		links += `<a href="/attribute-protected">Attribute-protected</a><a href="/orders/42">Order 42</a>`
+	}
+	label := "Account"
+	if who != "" {
+		label = html.EscapeString(who)
+	}
+	page := "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>" + html.EscapeString(title) + "</title>\n<link rel=\"stylesheet\" href=\"/styles.css\">\n</head>\n<body>\n<header><nav class=\"site-nav\">" + links + "</nav><details class=\"acct-menu\"><summary>" + label + "</summary><form action=\"/logout\" method=\"post\"><button type=\"submit\">Sign out</button></form></details></header>\n<main>\n" + body + "\n</main>\n</body>\n</html>\n"
+	d.writePage(w, status, page, headers)
+}
+
+func (d *demoServer) writePage(w http.ResponseWriter, status int, page string, headers map[string][]string) {
+	for name, values := range headers {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+	if w.Header().Get("content-type") == "" {
+		w.Header().Set("content-type", "text/html; charset=utf-8")
+	}
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, page)
+}
+
+func (d *demoServer) pepOn() bool {
+	client := d.tryClient()
+	return client != nil && client.Pep() != nil
+}
+
+func subjectLabel(person *gnap.Person) string {
+	if person == nil {
+		return ""
+	}
+	if person.Claims != nil {
+		if username, ok := person.Claims["username"].(string); ok && username != "" {
+			return username
+		}
+	}
+	for _, value := range []string{person.PreferredUsername, person.Email, person.Name} {
+		if value != "" {
+			return value
+		}
+	}
+	if person.Uid != nil && *person.Uid != "" {
+		return *person.Uid
+	}
+	return person.Sub
 }
 
 func (d *demoServer) readRaw() (map[string]any, error) {
@@ -200,7 +269,12 @@ func (d *demoServer) gnap() (*gnap.Client, error) {
 		d.clientErr = err.Error()
 		return nil, err
 	}
-	d.client = gnap.New(cfg)
+	client, err := gnap.New(cfg)
+	if err != nil {
+		d.clientErr = err.Error()
+		return nil, err
+	}
+	d.client = client
 	d.clientErr = ""
 	return d.client, nil
 }
@@ -211,28 +285,98 @@ func (d *demoServer) liveStatus(w http.ResponseWriter, r *http.Request) {
 	var subject any
 	session := d.session(r)
 	if session != nil && session.person != nil {
-		person := session.person
-		for _, value := range []string{person.PreferredUsername, person.Email, person.Name, person.Sub} {
-			if value != "" {
-				subject = value
-				break
-			}
+		if label := subjectLabel(session.person); label != "" {
+			subject = label
 		}
 	}
 	d.mu.Lock()
 	events := append([]map[string]string{}, d.liveEvents...)
 	state := d.receiverState
 	d.mu.Unlock()
-	raw, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"signedIn": session != nil,
 		"subject":  subject,
 		"receiver": state,
 		"events":   events,
+	}
+	if client := d.tryClient(); client != nil && client.Pep() != nil {
+		body["pep"] = gnap.StatusView(client.Pep())
+	}
+	raw, _ := json.Marshal(body)
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	w.WriteHeader(200)
+	_, _ = w.Write(raw)
+}
+
+func (d *demoServer) pepStatus(w http.ResponseWriter, r *http.Request) {
+	if d.session(r) == nil {
+		raw, _ := json.Marshal(map[string]string{"error": "sign in first"})
+		w.Header().Set("content-type", "application/json")
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(raw)
+		return
+	}
+	view := map[string]any{}
+	if client := d.tryClient(); client != nil && client.Pep() != nil {
+		view = gnap.StatusView(client.Pep())
+	}
+	mode, _ := view["mode"].(string)
+	raw, _ := json.Marshal(map[string]any{
+		"registered": view["registered"] == true,
+		"mode":       mode,
+		"policy":     map[string]any{"held": view["holdsPolicy"] == true},
 	})
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")
 	w.WriteHeader(200)
 	_, _ = w.Write(raw)
+}
+
+func (d *demoServer) protected(w http.ResponseWriter, r *http.Request, action, resourceType, resourceID string) {
+	session := d.session(r)
+	if session == nil {
+		d.html(w, http.StatusUnauthorized, "Sign in first", `<h1>Sign in first</h1><p><a class="button primary" href="/login">Sign in</a></p>`, map[string][]string{"cache-control": {"no-store"}})
+		return
+	}
+	who := subjectLabel(session.person)
+	client, err := d.gnap()
+	if err != nil {
+		d.shell(w, http.StatusForbidden, "Refused", "<h1>Refused</h1><p>"+html.EscapeString(err.Error())+"</p>", who, map[string][]string{"cache-control": {"no-store"}})
+		return
+	}
+	decision := client.DecideGrant(session.grant, gnap.MakeAccess(action, resourceType, resourceID))
+	status := decision.HTTPStatus()
+	var text, title string
+	escapedID := html.EscapeString(resourceID)
+	if resourceType == "attribute-protected" {
+		title = "Attribute-protected"
+		if status == 200 {
+			text = "The PEP permitted it: your attr1 is abc123."
+		} else {
+			text = "The PEP denied it."
+		}
+	} else if action == "write" {
+		title = "Order " + resourceID
+		if status != 200 {
+			text = "The PEP denied <code>write</code> on order " + escapedID
+		} else {
+			text = "The PEP permitted read."
+		}
+	} else {
+		title = "Order " + resourceID
+		if status == 200 {
+			text = "The PEP permitted read."
+		} else {
+			text = "The PEP denied it."
+		}
+	}
+	why := ""
+	if status != 200 {
+		why = "<p>" + html.EscapeString(decision.Why()) + "</p>"
+	}
+	d.shell(w, status, title, "<h1>"+html.EscapeString(title)+"</h1><p>"+text+"</p>"+why, who, map[string][]string{"cache-control": {"no-store"}})
 }
 
 // trackedID is the id the receiver knows a session by: the grant id, or the subject.
@@ -306,13 +450,8 @@ func (d *demoServer) tryClient() *gnap.Client {
 func (d *demoServer) home(w http.ResponseWriter, r *http.Request) {
 	client := d.tryClient()
 	if session := d.session(r); session != nil {
-		who := session.person.Sub
-		if session.person.Email != "" {
-			who = session.person.Email
-		} else if session.person.Name != "" {
-			who = session.person.Name
-		}
-		d.html(w, 200, "Signed in", "<h1>Signed in</h1><p>"+html.EscapeString(who)+"</p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>", nil)
+		who := subjectLabel(session.person)
+		d.shell(w, 200, "Signed in", "<h1>Signed in as "+html.EscapeString(who)+"</h1>", who, map[string][]string{"cache-control": {"no-store"}})
 		return
 	}
 	problem := ""
@@ -420,8 +559,10 @@ func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
 		delete(d.sessions, id)
 		receiver := d.receiver
 		d.mu.Unlock()
-		if ok && receiver != nil && session.grant.GrantID != "" {
-			receiver.Untrack(session.grant.GrantID)
+		if ok && receiver != nil {
+			if id := trackedID(session.grant); id != "" {
+				receiver.Untrack(id)
+			}
 		}
 		if ok {
 			if client, err := d.gnap(); err == nil {
@@ -560,6 +701,12 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 		return
 	}
 	receiver.On("*", d.remember)
+	if client.Config != nil {
+		receiver.SetAddSubjects(client.Config.AddSubjects)
+	}
+	if client.Pep() != nil {
+		receiver.UsePep(client.Pep())
+	}
 	if err := receiver.Start(); err != nil {
 		fmt.Println("ssf: not started:", err)
 		d.mu.Lock()

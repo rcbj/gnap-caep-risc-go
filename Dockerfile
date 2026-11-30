@@ -2,20 +2,25 @@
 # The demo image below does not run it.
 FROM golang:1.27 AS test
 WORKDIR /src
+COPY go.mod go.sum ./
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN go mod download
 COPY . .
 RUN go test ./...
 
 FROM golang:1.27 AS build
 WORKDIR /src
 # Only what the demo binary compiles from, so a new trust chain in demo/ does
-# not rebuild it.
-COPY go.mod ./
+# not rebuild it. The module download is this stage's own, including iya-pep-go.
+COPY go.mod go.sum ./
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN go mod download
 COPY *.go ./
 COPY cmd cmd
 RUN go build -o /out/gnap-demo ./cmd/demo
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/gnap-demo /app/gnap-demo
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts

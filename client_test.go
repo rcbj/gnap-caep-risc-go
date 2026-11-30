@@ -440,7 +440,11 @@ func clientFor(t *testing.T, proof string, extra map[string]any) *Client {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return New(cfg)
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return client
 }
 
 func started(t *testing.T, gnap *Client) (*GrantResult, map[string]any) {
@@ -802,7 +806,11 @@ func TestCertificateChainPutsTheLeafInTheKeyAndTheChainOnTLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	tlsOpt, err := New(cfg).TLS()
+	client, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsOpt, err := client.TLS()
 	if err != nil {
 		t.Fatal(err)
 	}
