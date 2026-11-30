@@ -7,8 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 // Display is the client name and URI shown to the resource owner.
@@ -50,8 +48,9 @@ type Config struct {
 	// AddSubjects is Add Subject and Remove Subject on the receiver. It defaults
 	// to true and is not a member of SSF. signals: false leaves it true.
 	AddSubjects bool
-	// Pep is the embedded PEP. Resolve builds it and does not start it.
-	Pep *pep.Pep
+	// embedded is the embedded PEP (Config.Pep with the iyapep tag). Resolve
+	// builds it and does not start it.
+	embedded embeddedPEP
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -406,7 +405,7 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 		if err != nil {
 			return nil, err
 		}
-		cfg.Pep = built
+		cfg.embedded = built
 	}
 	return cfg, nil
 }

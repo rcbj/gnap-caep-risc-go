@@ -2,4 +2,4 @@ module github.com/rcbj/gnap-caep-risc-go
 
 go 1.27
 
-require github.com/rcbj/iya-pep-go v0.0.0-20261130030305-e5dc96e55b57
+require github.com/rcbj/iya-pep-go v0.0.0-20261130092320-5bed6dddd52e

@@ -11,8 +11,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 const pollMethod = "urn:ietf:rfc:8936"
@@ -97,16 +95,9 @@ type SignalsReceiver struct {
 	doneCh      chan struct{}
 	stopOnce    sync.Once
 	addSubjects bool
-	policy      policyGuard
-	pepStream   pep.EventStream
+	policy      pepEvents
+	pepStream   string
 	added       map[string]struct{}
-}
-
-// policyGuard is the embedded PEP surface the receiver uses. *pep.Pep satisfies it.
-type policyGuard interface {
-	Config() *pep.PepConfig
-	SetEventStream(*pep.EventStream)
-	OnPolicyEvent(pep.Node) bool
 }
 
 // NewSignalsReceiver builds a receiver. onEndSessions is required. The transmitter is an http(s) URL.
@@ -163,10 +154,11 @@ func (r *SignalsReceiver) SetAddSubjects(add bool) {
 	r.mu.Unlock()
 }
 
-// UsePep attaches the embedded PEP whose policy events ride this stream. Call it before Start.
-// A PEP that does not want events (not local, and no permit cache) is ignored.
-func (r *SignalsReceiver) UsePep(guard policyGuard) {
-	if guard == nil || !wantsEvents(guard) {
+// usePep attaches the embedded PEP whose policy events ride this stream
+// (UsePep, pep.go, with the iyapep tag). A PEP that does not want events
+// (not local, and no permit cache) is ignored.
+func (r *SignalsReceiver) usePep(guard pepEvents) {
+	if guard == nil || !guard.wantsEvents() {
 		r.mu.Lock()
 		r.policy = nil
 		r.mu.Unlock()
@@ -174,7 +166,7 @@ func (r *SignalsReceiver) UsePep(guard policyGuard) {
 	}
 	r.mu.Lock()
 	r.policy = guard
-	event := pep.PoliciesChangedEvent
+	event := policiesChangedEvent
 	found := false
 	for _, one := range r.events {
 		if one == event {
@@ -193,7 +185,7 @@ func (r *SignalsReceiver) UsePep(guard policyGuard) {
 				r.log.Error(fmt.Sprintf("ssf: the PEP refused a policy event: %v", recovered))
 			}
 		}()
-		guard.OnPolicyEvent(nodeFromAny(signal.Payload))
+		guard.onPolicyEvent(signal.Payload)
 	})
 }
 
@@ -719,9 +711,9 @@ func (r *SignalsReceiver) noteInitialStream() {
 	if carried == nil {
 		carried = streamCarries(r.Stream, "events_requested")
 	}
-	state := pep.EventStreamExcluded
+	state := pepStreamExcluded
 	if carried == nil || *carried {
-		state = pep.EventStreamRequested
+		state = pepStreamRequested
 	}
 	r.mu.Lock()
 	r.pepStream = state
@@ -739,7 +731,7 @@ func streamCarries(stream map[string]any, name string) *bool {
 	}
 	found := false
 	for _, item := range list {
-		if text, ok := item.(string); ok && text == pep.PoliciesChangedEvent {
+		if text, ok := item.(string); ok && text == policiesChangedEvent {
 			found = true
 			break
 		}
@@ -747,7 +739,7 @@ func streamCarries(stream map[string]any, name string) *bool {
 	return &found
 }
 
-func (r *SignalsReceiver) notePep(state pep.EventStream) {
+func (r *SignalsReceiver) notePep(state string) {
 	r.mu.Lock()
 	policy := r.policy
 	r.mu.Unlock()
@@ -759,12 +751,11 @@ func (r *SignalsReceiver) notePep(state pep.EventStream) {
 			r.log.Warn(fmt.Sprintf("ssf: the PEP did not take the stream state: %v", recovered))
 		}
 	}()
-	policy.SetEventStream(&state)
+	policy.setEventStream(state)
 }
 
 func (r *SignalsReceiver) noteStreamDown() {
-	down := pep.EventStreamDown
-	r.notePep(down)
+	r.notePep(pepStreamDown)
 }
 
 func (r *SignalsReceiver) noteStreamHealthy() {
@@ -775,7 +766,7 @@ func (r *SignalsReceiver) noteStreamHealthy() {
 	if policy == nil {
 		return
 	}
-	policy.SetEventStream(&state)
+	policy.setEventStream(state)
 }
 
 func (r *SignalsReceiver) withRequestedEvents(stream map[string]any, endpoint string) map[string]any {
@@ -827,10 +818,7 @@ func (r *SignalsReceiver) addApplicationSubject() {
 		r.mu.Unlock()
 		return
 	}
-	application := ""
-	if cfg := r.policy.Config(); cfg != nil {
-		application = cfg.Application
-	}
+	application := r.policy.application()
 	r.mu.Unlock()
 	if application == "" {
 		return
@@ -1000,21 +988,6 @@ func plainStrings(value any) []string {
 		}
 	}
 	return out
-}
-
-func nodeFromAny(value any) pep.Node {
-	if value == nil {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	node, ok := pep.Load(string(raw))
-	if !ok {
-		return pep.ObjectNode(pep.NewObject())
-	}
-	return node
 }
 
 func audienceList(value any) []string {

@@ -16,15 +16,26 @@ The PEP never permits by default. A decision is a permit, a deny, or unavailable
 
 `local` is the default when `mode` is omitted. Pick `central` when decisions are infrequent or must reflect a change immediately, and `local` when decisions are on a hot path or must survive a short outage. Both modes are meant to give the same answer for the same request. `local` maps the request through the realm's catalogue the way iya-sts does.
 
-## Install
+## Install: optional, and pinned
 
-There is no feature flag and no vendored engine. Pin the module with a real pseudo-version:
+**The PEP is compiled only with the `iyapep` build tag**, the Go counterpart of the Rust library's optional `pep` feature:
 
 ```bash
-GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@e5dc96e55b57a6535351d1d09c57b574376fa02f
+go build -tags iyapep ./...      # with the embedded PEP
+go build ./...                   # without: nothing links iya-pep-go
 ```
 
-The Docker `test` stage and the demo `build` stage each copy `go.mod` and `go.sum` and run `go mod download` with that proxy, so the image fetches the module. A fetch that fails is left failed. A configuration without a `pep` section does not start a PEP. `Resolve` loads a section and does not dial. `New` and `FromFile` call `Start`. A start that fails is returned from `New`.
+- **Without the tag** this library does not import `github.com/rcbj/iya-pep-go`, so an application that does not want the PEP does not link it (`go list -deps` names no `iya-pep-go` package). `Config.Pep()`, `Client.Pep()`, `Decide`, `DecideGrant`, `SubjectFor`, `MakeAccess`, `StatusView`, `WantsEvents` and `SignalsReceiver.UsePep` exist only with the tag; `DefaultPDPURL`, `SubjectID` and `RememberRevoked` exist in both builds. A configuration with a `pep` section is refused by `Resolve`, never ignored, because ignoring it would leave the resources it guards unguarded: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`.
+- **One `-tags iyapep` enables it in every rcbj Go library at once**, since a Go build tag is not scoped to a module.
+- **The module is pinned to one commit.** `go.mod` names a pseudo-version, which is a commit, never a branch; `go.sum` holds its hash. There is no `replace` to a local path. To move it:
+
+```bash
+GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<commit>
+```
+
+- **The images include it.** The Docker `test` stage runs `go test ./...` and then `go test -tags iyapep ./...`, and the demo `build` stage builds with the tag. A fetch that fails is left failed, and the PEP tests do not skip.
+
+A configuration without a `pep` section does not start a PEP. `Resolve` loads a section and does not dial. `New` and `FromFile` call `Start`. A start that fails is returned from `New`.
 
 ## Before you start: set up iya-sts
 
@@ -168,7 +179,7 @@ Add a `pep` section to `gnap.json`. The JSON members are camelCase. The PEP is o
 | `tlsCa` | the library's `tlsCa`, when that value contains a PEM | PEM trust anchors for iya-sts's TLS. |
 | `timeoutMs` | 10000 | Per request to iya-sts. |
 
-An unknown member is refused (`pep.<key> is not a setting`), so a misspelt one does not quietly fall back to a default. `permitCacheMs` above zero, or `mode` `local`, is what makes the receiver ask for policy-change events. `pep` must be an object.
+The section is read with `pep.PepConfig.FromMap`, which takes it as this library holds it (`map[string]any`). An unknown member is refused (`pep.<key> is not a setting`), so a misspelt one does not quietly fall back to a default. `permitCacheMs` above zero, or `mode` `local`, is what makes the receiver ask for policy-change events. `pep` must be an object.
 
 ## Decide
 
@@ -216,15 +227,16 @@ The receiver tells the PEP how its stream is doing: `requested` when the deliver
 
 ## Operate it
 
-- **Health.** `StatusView` reports `mode`, `registered`, `holdsPolicy`, `policyCount`, `eventsReceived`, `syncToken` and `lastError`. It holds no secret. `GET /live-status` includes that object under `pep` when a PEP is configured. `GET /pep-status` answers `{registered, mode, policy: {held}}` and is 401 without a session.
+- **Health.** `StatusView(client.Pep())` reports `mode`, `registered`, `holdsPolicy`, `policyCount`, `eventsReceived`, `syncToken` and `lastError`. It holds no secret. `GET /live-status` includes that object under `pep` when a PEP is configured. `GET /pep-status` answers `{registered, mode, policy: {held}}` and is 401 without a session.
 - **In the console.** The PEP appears under **Protocols → XACML → Remote PEPs** with its kind, application, mode and whether its stream carries policy-change events.
-- **Rotating the key.** Generate a new key, certify it with `issue-pep-credential`, and replace the file.
+- **Rotating the key.** Generate a new key, certify it with `issue-pep-credential` (add `revokePrevious: true` to retire the old one), replace the file, and call `client.Pep().ReloadKey()`, or wait: the file is checked every 30 seconds.
 - **Audit.** In `local` mode each decision can become an audit row in iya-sts. In `central` mode iya-sts records its own.
 
 ## Troubleshooting
 
 | What you see | Likely cause |
 |---|---|
+| The configuration is refused: `this build has no embedded PEP` | The binary was built without `-tags iyapep`. Rebuild with the tag, or remove the `pep` section. |
 | Every decision unavailable, `registered` false, a problem mentioning 403 | The PEP's entry has no binding, or is bound to another application. Repeat step 3 with the right `application`. |
 | Unavailable and a problem naming the token endpoint (`invalid_grant`) | The key isn't certified for this account, or the account isn't in `remote-peps` (steps 2 and 3). |
 | Unavailable with no policy held yet (`local`) | The first pull hasn't succeeded. Check `lastError`: a 403 on the policy pull means the PEP isn't registered as an embedded `local` PEP bound to that application. |
@@ -236,7 +248,7 @@ The receiver tells the PEP how its stream is doing: `requested` when the deliver
 
 ## The demo
 
-With a `pep` section, the demo protects `GET /orders/<id>` (a `read` on resource type `order`, permitted when `acr` is non-empty) and `GET /attribute-protected` (a `read` permitted when directory attribute `attr1` is `abc123`). `POST /orders/<id>` is a `write`, which the policy denies. Any other method on those paths is 404. 401 without a sign-in, 200 on a permit, and 403 on a deny and on unavailable. The signed-in home page shows the username (the `username` claim, then `preferred_username`, email, name, `uid`, and `sub` only after those), and the top bar links Attribute-protected and Order 42 when a PEP is configured.
+The demo image is built with `-tags iyapep`. A demo built without it has no PEP, and its protected pages are always 403. With a `pep` section, the demo protects `GET /orders/<id>` (a `read` on resource type `order`, permitted when `acr` is non-empty) and `GET /attribute-protected` (a `read` permitted when directory attribute `attr1` is `abc123`). `POST /orders/<id>` is a `write`, which the policy denies. Any other method on those paths is 404. 401 without a sign-in, 200 on a permit, and 403 on a deny and on unavailable. The signed-in home page shows the username (the `username` claim, then `preferred_username`, email, name, `uid`, and `sub` only after those), and the top bar links Attribute-protected and Order 42 when a PEP is configured.
 
 One command sets it up:
 
@@ -248,13 +260,13 @@ It registers the client, then does steps 2 to 6: the service account `pep-gnap-d
 
 ### Testing the protected pages
 
-- **Unit** (`docker build --target test .`): `pep_test.go` covers the grant-endpoint realm, the subject id, the same-key refusal, ended grants, the revoked-URI cap, a local-mode stub that fails closed until a policy is held, and the receiver's subject and stream-state calls. It does not skip. It does not start iya-sts. This repository does not carry an AuthZEN case table.
+- **Unit** (`docker build --target test .`, which runs the suite without the tag and with it): `pep_off_test.go` holds the refusal without the tag; `pep_test.go` covers the grant-endpoint realm, the subject id, the same-key refusal, ended grants, the revoked-URI cap, a local-mode stub that fails closed until a policy is held, and the receiver's subject and stream-state calls, a claim that cannot be sent (Unavailable), and the event and stream names this library keeps without the package. It does not skip. It does not start iya-sts. This repository does not carry an AuthZEN case table.
 - **Live** (`python3 scripts/live_iya_sts.py --pep`): a fresh iya-sts and the install script with `--pep central`. After sign-in, `GET /live-status` must report `pep.mode` `central`. Credential-change and session-revoked still have to arrive. Ports stay 18560 and 18660. It refuses 3000, 8081 and 18481–18495. The PEP key is mounted after the image is checked, so the image still holds only the trust chain.
 
 The nightly workflow runs `python3 scripts/live_iya_sts.py` without `--pep`.
 
 ## See also
 
-- [`iya-pep-go`](https://github.com/rcbj/iya-pep-go): the module this library imports.
+- [`iya-pep-go`'s README](https://github.com/rcbj/iya-pep-go#readme): the module this library imports with the tag, its API and every configuration member, with its range.
 - iya-sts's [Remote PEP page](https://rcbj.github.io/iya-sts/v1.2.0/remote-pep.html): the service's side of the binding, registration and the scoped pull.
 - iya-sts's [CAEP events page](https://rcbj.github.io/iya-sts/v1.2.0/caep-events.html): the `pep-policies-changed` event.

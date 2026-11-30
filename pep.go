@@ -1,12 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package gnap
 
 import (
-	"encoding/json"
 	"errors"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -14,61 +14,15 @@ import (
 	"github.com/rcbj/iya-pep-go"
 )
 
-// SameKeyMessage is the refusal when pep.assertionKey is this client's instance key.
-const SameKeyMessage = "pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own"
-
-const revokedRemembered = 10000
-
-// DefaultPDPURL is the iya-sts base a GNAP grant endpoint belongs to, realm prefix kept.
-// https://sts/realm/acme/gnap and https://sts/realm/acme/as/gnap both give
-// https://sts/realm/acme. https://sts/gnap gives https://sts. An unparseable URL gives "".
-func DefaultPDPURL(grantEndpoint string) string {
-	parsed, err := url.Parse(grantEndpoint)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return ""
-	}
-	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return ""
-	}
-	origin := parsed.Scheme + "://" + parsed.Host
-	var segments []string
-	for _, part := range strings.Split(parsed.Path, "/") {
-		if part != "" {
-			segments = append(segments, part)
-		}
-	}
-	if len(segments) >= 2 && segments[0] == "realm" && segments[1] != "" {
-		return origin + "/realm/" + segments[1]
-	}
-	return origin
-}
-
-// SubjectID is the id iya-sts's PIP resolves: a non-empty account uid, else the
-// assertion's username claim, else preferred_username, else sub (kept even when empty).
-func SubjectID(person *Person) string {
-	if person == nil {
-		return ""
-	}
-	if person.Uid != nil && *person.Uid != "" {
-		return *person.Uid
-	}
-	if person.Claims != nil {
-		if username, ok := person.Claims["username"].(string); ok && username != "" {
-			return username
-		}
-	}
-	if person.PreferredUsername != "" {
-		return person.PreferredUsername
-	}
-	return person.Sub
-}
+// The embedded PEP, compiled with the iyapep build tag (pep_hook.go).
 
 // SubjectFor is the PEP's subject for the person a GNAP grant names. No request header is read.
-func SubjectFor(person *Person) pep.Subject {
-	return pep.Subject{}.User(SubjectID(person), claimsObject(person))
+// A claim that cannot be written as JSON is an error, and Decide answers Unavailable for it.
+func SubjectFor(person *Person) (pep.Subject, error) {
+	return pep.Subject{}.UserOf(SubjectID(person), claimsOf(person))
 }
 
-func claimsObject(person *Person) *pep.Object {
+func claimsOf(person *Person) map[string]any {
 	claims := map[string]any{}
 	if person != nil {
 		for key, value := range person.Claims {
@@ -85,15 +39,76 @@ func claimsObject(person *Person) *pep.Object {
 			claims["amr"] = items
 		}
 	}
-	raw, err := json.Marshal(claims)
+	return claims
+}
+
+// policyGuard is the embedded PEP surface the receiver uses. *pep.Pep satisfies it.
+type policyGuard interface {
+	Config() *pep.PepConfig
+	SetEventStream(*pep.EventStream)
+	OnPolicyEvent(pep.Node) bool
+}
+
+// guardEvents is a policyGuard as pepEvents (pep_hook.go).
+type guardEvents struct{ g policyGuard }
+
+func (e guardEvents) wantsEvents() bool { return wantsEvents(e.g) }
+
+func (e guardEvents) application() string {
+	cfg := e.g.Config()
+	if cfg == nil {
+		return ""
+	}
+	return cfg.Application
+}
+
+func (e guardEvents) onPolicyEvent(payload any) {
+	if built, ok := e.g.(*pep.Pep); ok {
+		mapped, _ := payload.(map[string]any)
+		built.OnPolicyEventMap(mapped)
+		return
+	}
+	node, err := pep.NodeOf(payload)
 	if err != nil {
-		return pep.NewObject()
+		node = pep.ObjectNode(pep.NewObject())
 	}
-	obj, ok := pep.ParseObject(string(raw))
-	if !ok || obj == nil {
-		return pep.NewObject()
+	e.g.OnPolicyEvent(node)
+}
+
+func (e guardEvents) setEventStream(state string) {
+	stream := pep.EventStream(state)
+	e.g.SetEventStream(&stream)
+}
+
+// UsePep attaches the embedded PEP whose policy events ride this stream. Call it before Start.
+// A PEP that does not want events (not local, and no permit cache) is ignored.
+func (r *SignalsReceiver) UsePep(guard policyGuard) {
+	if built, ok := guard.(*pep.Pep); guard == nil || (ok && built == nil) {
+		r.usePep(nil)
+		return
 	}
-	return obj
+	r.usePep(guardEvents{g: guard})
+}
+
+// pepGuard is iya-pep-go's PEP as embeddedPEP (pep_hook.go).
+type pepGuard struct{ p *pep.Pep }
+
+func (g *pepGuard) Start() error {
+	if err := g.p.Start(); err != nil {
+		return pepFail(err)
+	}
+	return nil
+}
+
+// Pep is the embedded PEP Resolve built, or nil when the configuration has no pep section.
+func (c *Config) Pep() *pep.Pep {
+	if c == nil {
+		return nil
+	}
+	if guard, ok := c.embedded.(*pepGuard); ok && guard != nil {
+		return guard.p
+	}
+	return nil
 }
 
 // WantsEvents reports whether a receiver given this PEP asks for pep-policies-changed.
@@ -166,37 +181,33 @@ func pepFail(err error) *Error {
 	return failCause("config", text, err)
 }
 
-func buildPep(section any, grantEndpoint, application string, signals bool, tlsCA, baseDir string, clientKey *ClientKey) (*pep.Pep, error) {
+func buildPep(section any, grantEndpoint, application string, signals bool, tlsCA, baseDir string, clientKey *ClientKey) (embeddedPEP, error) {
 	mapped, ok := AsMap(section)
-	if !ok {
+	if !ok || mapped == nil {
 		return nil, fail("config", "pep must be an object")
 	}
-	raw, err := json.Marshal(mapped)
-	if err != nil {
-		return nil, failCause("config", "pep must be an object", err)
+	given := make(map[string]any, len(mapped)+2)
+	for key, value := range mapped {
+		given[key] = value
 	}
-	obj, ok := pep.ParseObject(string(raw))
-	if !ok || obj == nil {
-		return nil, fail("config", "pep must be an object")
+	if _, present := given["signals"]; !present {
+		given["signals"] = signals
 	}
-	if _, present := obj.Get("signals"); !present {
-		obj.Set("signals", pep.BoolNode(signals))
+	if _, present := given["tlsCa"]; !present && strings.Contains(tlsCA, "-----BEGIN") {
+		given["tlsCa"] = tlsCA
 	}
-	if _, present := obj.Get("tlsCa"); !present && strings.Contains(tlsCA, "-----BEGIN") {
-		obj.Set("tlsCa", pep.StringNode(tlsCA))
-	}
-	if node, present := obj.Get("assertionKey"); present && node.IsText() && node.Str != "" && !filepath.IsAbs(node.Str) {
+	if key, isText := given["assertionKey"].(string); isText && key != "" && !filepath.IsAbs(key) {
 		base := baseDir
 		if base == "" {
 			base = "."
 		}
-		abs, absErr := filepath.Abs(filepath.Join(base, node.Str))
+		abs, absErr := filepath.Abs(filepath.Join(base, key))
 		if absErr != nil {
 			return nil, failCause("config", absErr.Error(), absErr)
 		}
-		obj.Set("assertionKey", pep.StringNode(abs))
+		given["assertionKey"] = abs
 	}
-	cfg, err := (*pep.PepConfig)(nil).FromJSON(obj, DefaultPDPURL(grantEndpoint), application)
+	cfg, err := new(pep.PepConfig).FromMap(given, DefaultPDPURL(grantEndpoint), application)
 	if err != nil {
 		return nil, pepFail(err)
 	}
@@ -205,9 +216,10 @@ func buildPep(section any, grantEndpoint, application string, signals bool, tlsC
 		return nil, pepFail(err)
 	}
 	if sameInstanceKey(clientKey, built) {
+		built.Close()
 		return nil, fail("config", SameKeyMessage)
 	}
-	return built, nil
+	return &pepGuard{p: built}, nil
 }
 
 func sameInstanceKey(clientKey *ClientKey, built *pep.Pep) bool {
@@ -231,15 +243,8 @@ func (c *Client) Pep() *pep.Pep {
 	if c == nil {
 		return nil
 	}
-	return c.embedded
-}
-
-func (c *Client) startPep() error {
-	if c == nil || c.embedded == nil {
-		return nil
-	}
-	if err := c.embedded.Start(); err != nil {
-		return pepFail(err)
+	if guard, ok := c.embedded.(*pepGuard); ok && guard != nil {
+		return guard.p
 	}
 	return nil
 }
@@ -259,10 +264,15 @@ func (c *Client) Decide(person *Person, access pep.Access) (decision pep.Decisio
 	if person == nil {
 		return pep.Deny("the grant names no subject")
 	}
-	if c == nil || c.embedded == nil {
+	embedded := c.Pep()
+	if embedded == nil {
 		return pep.Unavailable("no pep section is configured")
 	}
-	return c.embedded.Decide(SubjectFor(person), access)
+	subject, err := SubjectFor(person)
+	if err != nil {
+		return pep.Unavailable("the grant's claims cannot be sent: " + err.Error())
+	}
+	return embedded.Decide(subject, access)
 }
 
 // DecideGrant is Decide for a grant's subject. An ended grant is denied without asking.
@@ -277,32 +287,4 @@ func (c *Client) DecideGrant(grant *Grant, access pep.Access) pep.Decision {
 		return pep.Deny("the grant's access token has expired")
 	}
 	return c.Decide(grant.Subject, access)
-}
-
-// RememberRevoked records a continuation URI DecideGrant treats as revoked.
-// The ring keeps 10000 URIs and forgets the oldest.
-func (c *Client) RememberRevoked(uri string) {
-	if c == nil || uri == "" {
-		return
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if len(c.revoked) >= revokedRemembered {
-		c.revoked = append([]string{}, c.revoked[1:]...)
-	}
-	c.revoked = append(c.revoked, uri)
-}
-
-func (c *Client) revokedContains(uri string) bool {
-	if uri == "" {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, one := range c.revoked {
-		if one == uri {
-			return true
-		}
-	}
-	return false
 }

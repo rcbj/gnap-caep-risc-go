@@ -16,7 +16,7 @@ done, err := client.FinishRedirect(query, []string{started.Pending.ID})
 docker build --target test .
 ```
 
-The `test` stage and the demo `build` stage each download modules (`COPY go.mod go.sum`, `GOPROXY=https://proxy.golang.org,direct`, `go mod download`), including `github.com/rcbj/iya-pep-go`. The `test` stage then runs `go test ./...` in `golang:1.27`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final stage stays `debian:bookworm-slim` and installs openssl.
+The `test` stage and the demo `build` stage each download modules (`COPY go.mod go.sum`, `GOPROXY=https://proxy.golang.org,direct`, `go mod download`), including `github.com/rcbj/iya-pep-go`. The `test` stage then runs `go test ./...` and `go test -tags iyapep ./...` in `golang:1.27`; the demo `build` stage builds with `-tags iyapep`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final stage stays `debian:bookworm-slim` and installs openssl.
 
 Tests use an in-process stub on 127.0.0.1. They do not need a live authorization server.
 
@@ -59,7 +59,7 @@ Omitted or `true` keeps CAEP and RISC on, and the resolved configuration omits `
 
 ## Embedded PEP
 
-`docs/remote-pep.md`. A `pep` object is built by `buildPep` during `Resolve` (`pep.Create` loads the key and does not dial) and started by `New` and `FromFile`. No section leaves `Config.Pep` nil, and `Decide` answers unavailable. `DefaultPDPURL` is the grant endpoint's realm, never `idTokenIssuer`. `sameInstanceKey` compares `ClientKey.PrivatePEM` with `Pep.KeyThumbprint` through `pep.PEMThumbprint`. A thumbprint the function cannot make does not refuse. The same key returns `SameKeyMessage` with code `config`.
+`docs/remote-pep.md`. **The PEP is compiled only with the build tag `iyapep`**: `pep.go` and `cmd/demo/pep.go` carry it, `pep_off.go` and `cmd/demo/pep_off.go` are the build without it (`buildPep` refuses a `pep` section, naming the tag), and `pep_hook.go` is all the rest of the library sees of the PEP, so no other file imports `iya-pep-go`. A new use of the PEP goes through `embeddedPEP` or `pepEvents` in `pep_hook.go`, or `go list -deps ./...` without the tag starts naming iya-pep-go. A `pep` object is built by `buildPep` during `Resolve` (`pep.Create` loads the key and does not dial) and started by `New` and `FromFile`. No section leaves `Config.Pep()` nil, and `Decide` answers unavailable. `DefaultPDPURL` is the grant endpoint's realm, never `idTokenIssuer`. `sameInstanceKey` compares `ClientKey.PrivatePEM` with `Pep.KeyThumbprint` through `pep.PEMThumbprint`. A thumbprint the function cannot make does not refuse. The same key returns `SameKeyMessage` with code `config`.
 
 `Decision.HTTPStatus` is 200 only for a permit. Every PEP failure the demo shows is 403. Signed-out pages are 401 before `DecideGrant`. `MakeAccess` is `pep.Access.Of`. `SubjectFor` prefers a non-empty account uid, then the `username` claim, then `preferred_username`, then `sub`. Claims are the assertion's map, with `acr` and `amr` filled from the person when the assertion omitted them.
 
