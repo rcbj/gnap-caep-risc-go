@@ -145,6 +145,56 @@ func TestRefusesASignalsValueThatIsNotTrueOrFalse(t *testing.T) {
 	}
 }
 
+func TestAddSubjectsStaysOutOfTheSSFObject(t *testing.T) {
+	resolved := resolveTest(t, map[string]any{
+		"ssf": map[string]any{"transmitter": "https://idp.example/tx", "addSubjects": false, "pollIntervalMs": 1500},
+	})
+	if resolved.SSF == nil || resolved.SSF.Transmitter != "https://idp.example/tx" || resolved.SSF.PollIntervalMs != 1500 {
+		t.Fatalf("%#v", resolved.SSF)
+	}
+	if resolved.AddSubjects {
+		t.Fatal("addSubjects should be false")
+	}
+	kept := resolveTest(t, map[string]any{"ssf": map[string]any{"transmitter": "https://idp.example/tx"}})
+	if !kept.AddSubjects {
+		t.Fatal("addSubjects should default to true")
+	}
+	body := map[string]any{
+		"grantEndpoint": "https://idp.example/gnap",
+		"application":   "app",
+		"privateKey":    testKey(t),
+		"keyProof":      "httpsig",
+		"ssf":           map[string]any{"transmitter": "https://idp.example/tx", "addSubjects": "no"},
+	}
+	_, err := Resolve(body, ".")
+	if err == nil || err.Error() != "ssf.addSubjects must be true or false" {
+		t.Fatal(err)
+	}
+	off := resolveTest(t, map[string]any{
+		"signals": false,
+		"access":  []any{"openid"},
+		"ssf":     map[string]any{"transmitter": "https://idp.example/tx", "addSubjects": false},
+	})
+	if !off.AddSubjects || off.SSF != nil {
+		t.Fatalf("signals off addSubjects %v ssf %#v", off.AddSubjects, off.SSF)
+	}
+}
+
+func TestPepSectionMustBeAnObject(t *testing.T) {
+	body := map[string]any{
+		"grantEndpoint": "https://idp.example/gnap",
+		"application":   "app",
+		"privateKey":    testKey(t),
+		"keyProof":      "httpsig",
+		"pep":           "local",
+	}
+	_, err := Resolve(body, ".")
+	ge, ok := err.(*Error)
+	if !ok || ge.Code != "config" || err.Error() != "pep must be an object" {
+		t.Fatal(err)
+	}
+}
+
 func contains(text, part string) bool {
 	return len(part) == 0 || (len(text) >= len(part) && (text == part || len(text) > 0 && stringIndex(text, part) >= 0))
 }

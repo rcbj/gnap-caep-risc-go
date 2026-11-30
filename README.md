@@ -10,9 +10,9 @@ The private key stays in this process. The same `gnap.json` shape as the Python 
 docker build --target test .
 ```
 
-The `test` stage runs `go test ./...` in `golang:1.27`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite.
+The `test` stage and the demo `build` stage each copy `go.mod` and `go.sum` and run `go mod download` with `GOPROXY=https://proxy.golang.org,direct`, so `github.com/rcbj/iya-pep-go` is fetched from the module proxy. The `test` stage then runs `go test ./...` in `golang:1.27`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final image is `debian:bookworm-slim` and includes openssl, which makes the client key and can make a PEP key.
 
-`python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts from its `main` branch in memory mode when `IYA_STS_URL` is unset (`IYA_STS_IMAGE` names an iya-sts image to start instead of building one). It copies this checkout to a scratch build context, makes the client key and its self-signed certificate there with openssl in the demo image, and runs the install script `scripts/configure_iya_sts.py` (standard-library Python on the host), which registers the demo and writes the `tlsCa` chain. Then it rebuilds the demo image, checks the image carries that chain and no key, starts it with only the key and certificate mounted, no CA mount and `TLS_CA_REFRESH=0`, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. `LIVE_STS_PORT` (default 18560) and `LIVE_DEMO_PORT` (default 18660) choose the ports. It never binds port 3000 or 8081, and it runs no Go on the host. The nightly workflow runs the unit suite and this script at 07:14 UTC.
+`python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts from its `main` branch in memory mode when `IYA_STS_URL` is unset (`IYA_STS_IMAGE` names an iya-sts image to start instead of building one). It copies this checkout to a scratch build context, makes the client key and its self-signed certificate there with openssl in the demo image, and runs the install script `scripts/configure_iya_sts.py` (standard-library Python on the host), which registers the demo and writes the `tlsCa` chain. Then it rebuilds the demo image, checks the image carries that chain and no key, starts it with only the key and certificate mounted, no CA mount and `TLS_CA_REFRESH=0`, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. `LIVE_STS_PORT` (default 18560) and `LIVE_DEMO_PORT` (default 18660) choose the ports. It never binds port 3000 or 8081, and it runs no Go on the host. `--pep` (or `LIVE_PEP=1`) passes `--pep central` to the install script, mounts `generated/pep-key.pem` after that image check, and requires `pep.mode` `central` on the signed-in status. The nightly workflow runs the unit suite and this script without `--pep` at 07:14 UTC.
 
 Module path: `github.com/rcbj/gnap-caep-risc-go`. A release happens when the library's files changed since the last release's tag: `release.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published.
 
@@ -46,7 +46,25 @@ done, err := gnapClient.FinishRedirect(query, []string{started.Pending.ID})
 
 `signals: false` does not start the Shared Signals receiver, does not require transmitter metadata, and drops `ssf.read` and `ssf.manage` from the GNAP access. The resolved configuration includes `signals: false`. If those two rights were the only ones, configuration fails and asks for another right the authorization server grants. Any other value fails with `signals must be true or false`.
 
-`ssf.pollIntervalMs` is the poll interval in milliseconds.
+`ssf.pollIntervalMs` is the poll interval in milliseconds. `ssf.addSubjects` defaults to true and is stored on the resolved configuration beside `ssf`, not inside it. `false` turns Add Subject and Remove Subject off. Anything else fails with `ssf.addSubjects must be true or false`. With signals off, the default stays true and a value in the file is not read.
+
+## Embedded PEP
+
+A `pep` section asks iya-sts whether the person a grant names may do something. The engine is [`iya-pep-go`](https://github.com/rcbj/iya-pep-go), package `pep`. `Resolve` loads it and does not start it. `New` and `FromFile` start it. [docs/remote-pep.md](docs/remote-pep.md) is the setup.
+
+`pdpUrl` defaults to the grant endpoint's realm (`https://sts/realm/acme/gnap` gives `https://sts/realm/acme`), not `idTokenIssuer`. The assertion key is compared with the client instance key by `PEMThumbprint`. The same key is refused: `pep.assertionKey is the GNAP client instance key (privateKey); the PEP needs a key of its own`.
+
+`Decide` and `DecideGrant` do not return an error. `Decision.HTTPStatus` is 200 for a permit and 403 for a deny and for unavailable. A signed-out 401 is the caller's question, asked before the PEP.
+
+In `local` mode, and in `central` mode with `permitCacheMs`, the receiver asks for `pep-policies-changed`, adds the application as an opaque subject when it starts, and never removes that subject. It adds the person at sign-in and removes them when their last sign-in ends. A refusal is logged once and does not fail the sign-in.
+
+```bash
+ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py --config demo/gnap.json --pep central
+```
+
+`--pep` without a mode is local. Generate the client key first; a configuration with no `pep` section still loads. When the realm checks GNAP mutual TLS by PKI, the same script still issues the client's certificate and replaces the generated key. The certificate's name is readable. It is not `CN=localhost`.
+
+With a `pep` section the demo's signed-in pages link `GET /attribute-protected` (permitted when directory `attr1` is `abc123`) and `GET /orders/42` (a read permitted when the sign-in has an `acr`). `POST /orders/42` is a write. Any other method on those paths is 404. Both pages are 401 while signed out. The signed-in home page shows the username. The catalogue row `subject.acr` maps to `urn:example:acr`.
 
 ## Demo
 

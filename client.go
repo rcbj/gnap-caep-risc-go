@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/rcbj/iya-pep-go"
 )
 
 var frontChannel = []string{"access_token", "id_token", "token", "value", "continue", "refresh_token"}
@@ -76,6 +78,8 @@ type Client struct {
 	order      []string
 	used       map[string]struct{}
 	usedOrder  []string
+	embedded   *pep.Pep
+	revoked    []string
 }
 
 // FromFile loads gnap.json and returns a client.
@@ -84,18 +88,24 @@ func FromFile(path string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return New(cfg), nil
+	return New(cfg)
 }
 
-// New returns a client for an already resolved configuration.
-func New(cfg *Config) *Client {
-	return &Client{
+// New returns a client for an already resolved configuration. It starts the
+// embedded PEP when the configuration has one. Resolve does not.
+func New(cfg *Config) (*Client, error) {
+	client := &Client{
 		Config:     cfg,
 		subIDs:     append([]string{}, cfg.SubIDFormats...),
 		assertions: append([]string{}, cfg.AssertionFormats...),
 		pending:    map[string]*Pending{},
 		used:       map[string]struct{}{},
+		embedded:   cfg.Pep,
 	}
+	if err := client.startPep(); err != nil {
+		return nil, err
+	}
+	return client, nil
 }
 
 // TLS is the back-channel trust material, including the mutual TLS chain when that proof is in use.
@@ -371,7 +381,11 @@ func (c *Client) Revoke(grant *Grant) error {
 		return err
 	}
 	_, err := c.signedJSON("DELETE", grant.Continuation.URI, nil, grant.Continuation.AccessToken)
-	return err
+	if err != nil {
+		return err
+	}
+	c.RememberRevoked(grant.Continuation.URI)
+	return nil
 }
 
 // EnsureFresh rotates when the access token expires within 60 seconds. now is milliseconds.

@@ -59,6 +59,21 @@ func (m *memoryIndex) add(session TrackedSession) {
 	m.sessions[session.LocalID] = session
 }
 
+func (m *memoryIndex) get(localID string) (TrackedSession, bool) {
+	session, ok := m.sessions[localID]
+	return session, ok
+}
+
+func (m *memoryIndex) snapshot() []TrackedSession {
+	out := make([]TrackedSession, 0, len(m.order))
+	for _, id := range m.order {
+		if session, ok := m.sessions[id]; ok {
+			out = append(out, session)
+		}
+	}
+	return out
+}
+
 func (m *memoryIndex) remove(localID string) {
 	if _, ok := m.sessions[localID]; !ok {
 		return
