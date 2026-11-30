@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
 // SPDX-License-Identifier: MIT
 
+//go:build iyapep
+
 package gnap
 
 import (
@@ -78,7 +80,7 @@ func TestSubjectIDPrefersAccountThenUsernameThenPreferredThenSub(t *testing.T) {
 		t.Fatal(got)
 	}
 	filled := &Person{Sub: "sub", Acr: "loa", Amr: []string{"pwd"}}
-	subject := SubjectFor(filled)
+	subject := mustSubject(t, filled)
 	if subject.ID != "sub" {
 		t.Fatal(subject.ID)
 	}
@@ -90,7 +92,7 @@ func TestSubjectIDPrefersAccountThenUsernameThenPreferredThenSub(t *testing.T) {
 	if !ok || !amr.IsArray() || len(amr.Arr) != 1 || !amr.Arr[0].IsText() || amr.Arr[0].Str != "pwd" {
 		t.Fatalf("amr %#v", amr)
 	}
-	kept := SubjectFor(testPerson("sub", &ada, "", map[string]any{"acr": "from-claim"}))
+	kept := mustSubject(t, testPerson("sub", &ada, "", map[string]any{"acr": "from-claim"}))
 	if kept.ID != "ada" {
 		t.Fatal(kept.ID)
 	}
@@ -146,35 +148,35 @@ func TestTheAssertionKeyMustNotBeTheClientKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resolved.Pep == nil || WantsEvents(resolved.Pep) {
+	if resolved.Pep() == nil || WantsEvents(resolved.Pep()) {
 		t.Fatal("central without a cache wants no events")
 	}
 	cached, err := Resolve(pepSection(clientKey.PrivateKeyPEM, different, "central", map[string]any{"permitCacheMs": 1000}), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !WantsEvents(cached.Pep) {
+	if !WantsEvents(cached.Pep()) {
 		t.Fatal("a permit cache wants events")
 	}
 	local, err := Resolve(pepSection(clientKey.PrivateKeyPEM, different, nil, nil), dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !WantsEvents(local.Pep) {
+	if !WantsEvents(local.Pep()) {
 		t.Fatal("local wants events")
 	}
-	view := StatusView(local.Pep)
+	view := StatusView(local.Pep())
 	if view["mode"] != "local" {
 		t.Fatalf("%#v", view)
 	}
 	ada := "ada"
-	subject := SubjectFor(testPerson("sub", &ada, "", map[string]any{"acr": "urn:example:loa2", "username": "from-token"}))
+	subject := mustSubject(t, testPerson("sub", &ada, "", map[string]any{"acr": "urn:example:loa2", "username": "from-token"}))
 	if subject.ID != "ada" {
 		t.Fatal(subject.ID)
 	}
-	resolved.Pep.Stop()
-	cached.Pep.Stop()
-	local.Pep.Stop()
+	resolved.Pep().Stop()
+	cached.Pep().Stop()
+	local.Pep().Stop()
 }
 
 func grantFor(person *Person, expiresAt *float64, continuation *Continuation) *Grant {
@@ -669,5 +671,62 @@ func TestCentralWithoutACacheDoesNotAskForThePolicyEvent(t *testing.T) {
 	}
 	if names := guard.names(); len(names) != 0 {
 		t.Fatal(names)
+	}
+}
+
+func mustSubject(t *testing.T, person *Person) pep.Subject {
+	t.Helper()
+	subject, err := SubjectFor(person)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return subject
+}
+
+// pep_hook.go keeps the event type and the stream states as strings so that
+// a build without the tag does not import the package; they must be its.
+func TestHookConstantsAreThePackages(t *testing.T) {
+	if policiesChangedEvent != pep.PoliciesChangedEvent {
+		t.Fatal(policiesChangedEvent)
+	}
+	for mine, theirs := range map[string]pep.EventStream{
+		pepStreamRequested: pep.EventStreamRequested,
+		pepStreamExcluded:  pep.EventStreamExcluded,
+		pepStreamDown:      pep.EventStreamDown,
+	} {
+		if mine != string(theirs) {
+			t.Fatal(mine, theirs)
+		}
+	}
+}
+
+// A claim the PEP cannot send makes the decision Unavailable, never a
+// Permit decided on a subject that lost its claims.
+func TestAClaimThatCannotBeSentIsUnavailable(t *testing.T) {
+	clientKey, err := CreateSelfSignedKeyPair("app", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := CreateSelfSignedKeyPair("pep", nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "pep.pem")
+	if err := os.WriteFile(keyPath, []byte(other.PrivateKeyPEM), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Resolve(pepSection(clientKey.PrivateKeyPEM, keyPath, "central", nil), dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Not started: Decide needs only the PEP, and the claims fail first.
+	client := &Client{Config: cfg, embedded: cfg.embedded}
+	if _, err := SubjectFor(testPerson("sub", nil, "", map[string]any{"bad": make(chan int)})); err == nil {
+		t.Fatal("a claim encoding/json cannot write was taken")
+	}
+	decision := client.Decide(testPerson("sub", nil, "", map[string]any{"bad": make(chan int)}), MakeAccess("read", "order", "1"))
+	if decision.Kind() != pep.KindUnavailable || !strings.Contains(decision.Why(), "cannot be sent") {
+		t.Fatalf("%+v", decision)
 	}
 }

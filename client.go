@@ -10,8 +10,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/rcbj/iya-pep-go"
 )
 
 var frontChannel = []string{"access_token", "id_token", "token", "value", "continue", "refresh_token"}
@@ -78,7 +76,7 @@ type Client struct {
 	order      []string
 	used       map[string]struct{}
 	usedOrder  []string
-	embedded   *pep.Pep
+	embedded   embeddedPEP
 	revoked    []string
 }
 
@@ -100,7 +98,7 @@ func New(cfg *Config) (*Client, error) {
 		assertions: append([]string{}, cfg.AssertionFormats...),
 		pending:    map[string]*Pending{},
 		used:       map[string]struct{}{},
-		embedded:   cfg.Pep,
+		embedded:   cfg.embedded,
 	}
 	if err := client.startPep(); err != nil {
 		return nil, err

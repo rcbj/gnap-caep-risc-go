@@ -6,7 +6,10 @@ COPY go.mod go.sum ./
 ENV GOPROXY=https://proxy.golang.org,direct
 RUN go mod download
 COPY . .
-RUN go test ./...
+# The embedded PEP is optional, compiled only with the iyapep build tag, so
+# the suite runs twice: without the tag (a pep section is refused and nothing
+# links iya-pep-go) and with it (the PEP tests). No PEP test is skipped.
+RUN go test ./... && go test -tags iyapep ./...
 
 FROM golang:1.27 AS build
 WORKDIR /src
@@ -17,7 +20,8 @@ ENV GOPROXY=https://proxy.golang.org,direct
 RUN go mod download
 COPY *.go ./
 COPY cmd cmd
-RUN go build -o /out/gnap-demo ./cmd/demo
+# The demo image carries the embedded PEP.
+RUN go build -tags iyapep -o /out/gnap-demo ./cmd/demo
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates openssl && rm -rf /var/lib/apt/lists/*

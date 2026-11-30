@@ -203,8 +203,7 @@ func (d *demoServer) writePage(w http.ResponseWriter, status int, page string, h
 }
 
 func (d *demoServer) pepOn() bool {
-	client := d.tryClient()
-	return client != nil && client.Pep() != nil
+	return hasPep(d.tryClient())
 }
 
 func subjectLabel(person *gnap.Person) string {
@@ -299,8 +298,8 @@ func (d *demoServer) liveStatus(w http.ResponseWriter, r *http.Request) {
 		"receiver": state,
 		"events":   events,
 	}
-	if client := d.tryClient(); client != nil && client.Pep() != nil {
-		body["pep"] = gnap.StatusView(client.Pep())
+	if client := d.tryClient(); hasPep(client) {
+		body["pep"] = pepView(client)
 	}
 	raw, _ := json.Marshal(body)
 	w.Header().Set("content-type", "application/json")
@@ -319,8 +318,8 @@ func (d *demoServer) pepStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	view := map[string]any{}
-	if client := d.tryClient(); client != nil && client.Pep() != nil {
-		view = gnap.StatusView(client.Pep())
+	if client := d.tryClient(); hasPep(client) {
+		view = pepView(client)
 	}
 	mode, _ := view["mode"].(string)
 	raw, _ := json.Marshal(map[string]any{
@@ -346,8 +345,7 @@ func (d *demoServer) protected(w http.ResponseWriter, r *http.Request, action, r
 		d.shell(w, http.StatusForbidden, "Refused", "<h1>Refused</h1><p>"+html.EscapeString(err.Error())+"</p>", who, map[string][]string{"cache-control": {"no-store"}})
 		return
 	}
-	decision := client.DecideGrant(session.grant, gnap.MakeAccess(action, resourceType, resourceID))
-	status := decision.HTTPStatus()
+	status, decisionWhy := pepDecide(client, session.grant, action, resourceType, resourceID)
 	var text, title string
 	escapedID := html.EscapeString(resourceID)
 	if resourceType == "attribute-protected" {
@@ -374,7 +372,7 @@ func (d *demoServer) protected(w http.ResponseWriter, r *http.Request, action, r
 	}
 	why := ""
 	if status != 200 {
-		why = "<p>" + html.EscapeString(decision.Why()) + "</p>"
+		why = "<p>" + html.EscapeString(decisionWhy) + "</p>"
 	}
 	d.shell(w, status, title, "<h1>"+html.EscapeString(title)+"</h1><p>"+text+"</p>"+why, who, map[string][]string{"cache-control": {"no-store"}})
 }
@@ -704,9 +702,7 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 	if client.Config != nil {
 		receiver.SetAddSubjects(client.Config.AddSubjects)
 	}
-	if client.Pep() != nil {
-		receiver.UsePep(client.Pep())
-	}
+	usePep(receiver, client)
 	if err := receiver.Start(); err != nil {
 		fmt.Println("ssf: not started:", err)
 		d.mu.Lock()
