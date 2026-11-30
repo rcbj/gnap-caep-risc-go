@@ -68,8 +68,11 @@ type pollFlight struct {
 }
 
 // SignalsReceiver polls one Shared Signals stream. Stop waits until the poll Start already had in flight has finished.
+//
+// Its transmitter configuration and stream are written by Start and read by
+// every poll, Track, Untrack and Verify, always under mu.
 type SignalsReceiver struct {
-	Stream      map[string]any
+	stream      map[string]any
 	transmitter string
 	tls         TLSOpt
 	headers     func(SSFRequest) map[string]string
@@ -98,6 +101,9 @@ type SignalsReceiver struct {
 	policy      pepEvents
 	pepStream   string
 	added       map[string]struct{}
+	// personLocks holds one lock per person being tracked or untracked.
+	personLocksMu sync.Mutex
+	personLocks   map[string]*personLock
 }
 
 // NewSignalsReceiver builds a receiver. onEndSessions is required. The transmitter is an http(s) URL.
@@ -191,24 +197,80 @@ func (r *SignalsReceiver) usePep(guard pepEvents) {
 
 // Track remembers a local session and, when Add Subject is on, names the person on the stream.
 func (r *SignalsReceiver) Track(session TrackedSession) {
+	unlock := r.lockPerson(session)
 	r.mu.Lock()
 	replaced, had := r.index.get(session.LocalID)
 	r.index.add(session)
 	r.mu.Unlock()
-	if had {
-		r.subjectGone(replaced)
-	}
 	r.subjectAdded(session)
+	unlock()
+	if had {
+		unlockReplaced := r.lockPerson(replaced)
+		r.subjectGone(replaced)
+		unlockReplaced()
+	}
 }
 
 // Untrack forgets a local session and removes its subject when no other sign-in maps to it.
 func (r *SignalsReceiver) Untrack(localID string) {
 	r.mu.Lock()
 	gone, had := r.index.get(localID)
+	r.mu.Unlock()
+	if !had {
+		return
+	}
+	// The removal, the check for the person's other sessions and the
+	// Remove Subject are one step under the person's lock, which Track's
+	// Add Subject takes too, so the transmitter's last word about a person
+	// is Add Subject exactly while a session of theirs is tracked.
+	unlock := r.lockPerson(gone)
+	defer unlock()
+	r.mu.Lock()
+	gone, had = r.index.get(localID)
 	r.index.remove(localID)
 	r.mu.Unlock()
 	if had {
 		r.subjectGone(gone)
+	}
+}
+
+type personLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+// lockPerson serialises Track and Untrack for one person (or one email
+// address when the session names no person) and returns the unlock.
+func (r *SignalsReceiver) lockPerson(session TrackedSession) func() {
+	key := ""
+	if strings.TrimSpace(session.Person) != "" {
+		key = "person:" + strings.TrimSpace(session.Person)
+	} else if strings.TrimSpace(session.Email) != "" {
+		key = "email:" + strings.ToLower(strings.TrimSpace(session.Email))
+	}
+	if key == "" {
+		return func() {}
+	}
+	r.personLocksMu.Lock()
+	if r.personLocks == nil {
+		r.personLocks = map[string]*personLock{}
+	}
+	lock := r.personLocks[key]
+	if lock == nil {
+		lock = &personLock{}
+		r.personLocks[key] = lock
+	}
+	lock.refs++
+	r.personLocksMu.Unlock()
+	lock.mu.Lock()
+	return func() {
+		lock.mu.Unlock()
+		r.personLocksMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(r.personLocks, key)
+		}
+		r.personLocksMu.Unlock()
 	}
 }
 
@@ -283,17 +345,24 @@ func (r *SignalsReceiver) discover() error {
 				return fail("ssf", "the transmitter does not offer poll delivery (RFC 8936)")
 			}
 		}
+		r.mu.Lock()
 		r.config = doc
+		r.mu.Unlock()
 		return nil
 	}
 	return last
 }
 
 func (r *SignalsReceiver) jwks(force bool) ([]map[string]any, error) {
+	r.mu.Lock()
 	if !force && len(r.keys) > 0 && float64(time.Now().UnixMilli())-r.keysAt < 3600000 {
-		return r.keys, nil
+		keys := r.keys
+		r.mu.Unlock()
+		return keys, nil
 	}
-	status, raw, err := r.call("GET", str(r.config["jwks_uri"]), nil)
+	uri := str(r.config["jwks_uri"])
+	r.mu.Unlock()
+	status, raw, err := r.call("GET", uri, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -310,13 +379,15 @@ func (r *SignalsReceiver) jwks(force bool) ([]map[string]any, error) {
 			keys = append(keys, one)
 		}
 	}
+	r.mu.Lock()
 	r.keys = keys
 	r.keysAt = float64(time.Now().UnixMilli())
+	r.mu.Unlock()
 	return keys, nil
 }
 
 func (r *SignalsReceiver) ensureStream() error {
-	endpoint := str(r.config["configuration_endpoint"])
+	endpoint := str(r.configDoc()["configuration_endpoint"])
 	status, raw, err := r.call("GET", endpoint, nil)
 	if err != nil {
 		return err
@@ -336,7 +407,10 @@ func (r *SignalsReceiver) ensureStream() error {
 			}
 			delivery, _ := AsMap(stream["delivery"])
 			if str(delivery["method"]) == pollMethod {
-				r.Stream = r.withRequestedEvents(stream, endpoint)
+				kept := r.withRequestedEvents(stream, endpoint)
+				r.mu.Lock()
+				r.stream = kept
+				r.mu.Unlock()
 				return nil
 			}
 		}
@@ -359,7 +433,9 @@ func (r *SignalsReceiver) ensureStream() error {
 	if (status != 200 && status != 201) || !ok || str(created["stream_id"]) == "" {
 		return fmtFail("ssf", "creating a stream at %s answered %d: %s", endpoint, status, clip(raw, 300))
 	}
-	r.Stream = created
+	r.mu.Lock()
+	r.stream = created
+	r.mu.Unlock()
 	return nil
 }
 
@@ -381,15 +457,16 @@ func (r *SignalsReceiver) Start() error {
 		return err
 	}
 	r.noteInitialStream()
-	delivery, _ := AsMap(r.Stream["delivery"])
+	stream := r.streamDoc()
+	delivery, _ := AsMap(stream["delivery"])
 	endpoint := str(delivery["endpoint_url"])
 	if endpoint == "" {
 		return fail("ssf", "the stream has no poll endpoint_url")
 	}
 	r.addApplicationSubject()
 	r.addKnownSessions()
-	delivered, _ := AsList(r.Stream["events_delivered"])
-	r.log.Info(fmt.Sprintf("ssf: polling stream %s at %s, delivering %d event type(s)", str(r.Stream["stream_id"]), endpoint, len(delivered)))
+	delivered, _ := AsList(stream["events_delivered"])
+	r.log.Info(fmt.Sprintf("ssf: polling stream %s at %s, delivering %d event type(s)", str(stream["stream_id"]), endpoint, len(delivered)))
 	entered := make(chan struct{})
 	r.mu.Lock()
 	r.running = true
@@ -488,7 +565,7 @@ func (r *SignalsReceiver) PollOnce() (bool, error) {
 }
 
 func (r *SignalsReceiver) pollNow() (bool, error) {
-	delivery, _ := AsMap(r.Stream["delivery"])
+	delivery, _ := AsMap(r.streamDoc()["delivery"])
 	rawURL := str(delivery["endpoint_url"])
 	r.mu.Lock()
 	ack := append([]string{}, r.ack...)
@@ -608,10 +685,11 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if header["typ"] != nil && strings.ToLower(str(header["typ"])) != "secevent+jwt" {
 		return fmtFail("validation", "the SET's typ is %s", toString(header["typ"]))
 	}
-	if str(payload["iss"]) != str(r.config["issuer"]) {
-		return fmtFail("validation", "the SET was issued by %s, not %s", toString(payload["iss"]), str(r.config["issuer"]))
+	issuer := str(r.configDoc()["issuer"])
+	if str(payload["iss"]) != issuer {
+		return fmtFail("validation", "the SET was issued by %s, not %s", toString(payload["iss"]), issuer)
 	}
-	want := audienceList(r.Stream["aud"])
+	want := audienceList(r.streamDoc()["aud"])
 	got := audienceList(payload["aud"])
 	if len(want) > 0 {
 		match := false
@@ -639,7 +717,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 				subjectSource = body["subject"]
 			}
 		}
-		subject := SubjectOf(subjectSource, str(r.config["issuer"]))
+		subject := SubjectOf(subjectSource, issuer)
 		sessions := r.sessionsFor(eventType, subject)
 		ends := containsString(r.endOn, eventType) && len(sessions) > 0
 		event := &SignalEvent{
@@ -707,9 +785,10 @@ func (r *SignalsReceiver) noteInitialStream() {
 	if policy == nil {
 		return
 	}
-	carried := streamCarries(r.Stream, "events_delivered")
+	stream := r.streamDoc()
+	carried := streamCarries(stream, "events_delivered")
 	if carried == nil {
-		carried = streamCarries(r.Stream, "events_requested")
+		carried = streamCarries(stream, "events_requested")
 	}
 	state := pepStreamExcluded
 	if carried == nil || *carried {
@@ -835,7 +914,14 @@ func (r *SignalsReceiver) addKnownSessions() {
 	sessions := r.index.snapshot()
 	r.mu.Unlock()
 	for _, session := range sessions {
-		r.subjectAdded(session)
+		unlock := r.lockPerson(session)
+		r.mu.Lock()
+		_, still := r.index.get(session.LocalID)
+		r.mu.Unlock()
+		if still {
+			r.subjectAdded(session)
+		}
+		unlock()
 	}
 }
 
@@ -949,11 +1035,11 @@ func (r *SignalsReceiver) subjectOfSession(session TrackedSession) map[string]st
 }
 
 func (r *SignalsReceiver) subjectEndpoint(name string) (string, string, bool) {
-	if r.config == nil || r.Stream == nil {
+	if r.config == nil || r.stream == nil {
 		return "", "", false
 	}
 	endpoint := str(r.config[name])
-	streamID := str(r.Stream["stream_id"])
+	streamID := str(r.stream["stream_id"])
 	if endpoint == "" || streamID == "" {
 		return "", "", false
 	}
@@ -1028,13 +1114,41 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	return nil
 }
 
+// Stream is a copy of the poll stream, once Start has found or created it.
+func (r *SignalsReceiver) Stream() map[string]any {
+	stream := r.streamDoc()
+	if stream == nil {
+		return nil
+	}
+	copied := make(map[string]any, len(stream))
+	for key, value := range stream {
+		copied[key] = value
+	}
+	return copied
+}
+
+// streamDoc is the stream, read under mu. The map is replaced, never
+// changed in place, so the caller may read it after the lock.
+func (r *SignalsReceiver) streamDoc() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.stream
+}
+
+// configDoc is the transmitter configuration, read under mu.
+func (r *SignalsReceiver) configDoc() map[string]any {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.config
+}
+
 // Verify asks the transmitter to send a verification event.
 func (r *SignalsReceiver) Verify(state string) error {
-	endpoint := str(r.config["verification_endpoint"])
+	endpoint := str(r.configDoc()["verification_endpoint"])
 	if endpoint == "" {
 		return fail("ssf", "the transmitter publishes no verification_endpoint")
 	}
-	body := map[string]any{"stream_id": str(r.Stream["stream_id"])}
+	body := map[string]any{"stream_id": str(r.streamDoc()["stream_id"])}
 	if state != "" {
 		body["state"] = state
 	}
