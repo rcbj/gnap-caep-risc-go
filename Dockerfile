@@ -9,7 +9,10 @@ COPY . .
 # The embedded PEP is optional, compiled only with the iyapep build tag, so
 # the suite runs twice: without the tag (a pep section is refused and nothing
 # links iya-pep-go) and with it (the PEP tests). No PEP test is skipped.
-RUN go test ./... && go test -tags iyapep ./...
+# -race: the TestConcurrency tests (concurrency_test.go,
+# cmd/demo/concurrency_test.go) rely on the race detector, with and without
+# the tag.
+RUN go test -race ./... && go test -race -tags iyapep ./...
 
 FROM golang:1.27 AS build
 WORKDIR /src

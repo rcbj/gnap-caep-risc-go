@@ -67,7 +67,14 @@ type demoServer struct {
 	clientErr   string
 	sessions    map[string]sessionRecord
 	receiver    *gnap.SignalsReceiver
-	latest      *gnap.Grant
+	// receiverMu makes the receiver's start one step: concurrent first
+	// sign-ins wait for one start rather than each starting a receiver.
+	receiverMu sync.Mutex
+	// ssfGrant is the application's own client-only grant, which the
+	// receiver polls with; never a person's. ssfMu makes its request and
+	// rotation single-flight.
+	ssfMu    sync.Mutex
+	ssfGrant *gnap.Grant
 	// receiverState and liveEvents are for GET /live-status: the receiver's state, and the type and
 	// jti of each event it accepted. No tokens.
 	receiverState string
@@ -410,31 +417,47 @@ func (d *demoServer) endTracked(ids []string) int {
 	return ended
 }
 
-// remember records an accepted event for /live-status. A session-revoked event that ended no tracked
-// session still ends this demo's one local session, if it has exactly one: the event can name the
-// sign-on session by an id the grant did not carry.
+// remember records an accepted event for /live-status; every signed-in user sees every event. A
+// session-revoked event that ended no tracked session (the event can name the sign-on session by an id
+// the grant did not carry) ends the local sessions whose person or email is the event's subject, and
+// nobody else's.
 func (d *demoServer) remember(event *gnap.SignalEvent) {
 	d.mu.Lock()
 	d.liveEvents = append(d.liveEvents, map[string]string{"type": event.Type, "jti": event.JTI})
 	if len(d.liveEvents) > 100 {
 		d.liveEvents = d.liveEvents[len(d.liveEvents)-100:]
 	}
-	var orphan *sessionRecord
-	if event.Type == gnap.EventSessionRevoked && !event.Ended && len(d.sessions) == 1 {
+	var orphans []sessionRecord
+	if event.Type == gnap.EventSessionRevoked && !event.Ended {
 		for local, record := range d.sessions {
-			copied := record
-			orphan = &copied
-			delete(d.sessions, local)
+			if isSubject(record.person, event.Subject) {
+				orphans = append(orphans, record)
+				delete(d.sessions, local)
+			}
 		}
 	}
 	receiver := d.receiver
 	d.mu.Unlock()
-	if orphan != nil {
-		fmt.Println("ssf: session-revoked matched no tracked session; ending this demo's one local session")
-		if receiver != nil {
+	if len(orphans) > 0 {
+		fmt.Printf("ssf: session-revoked matched no tracked session; ended %d local session(s) of the person it names\n", len(orphans))
+	}
+	if receiver != nil {
+		for _, orphan := range orphans {
 			receiver.Untrack(trackedID(orphan.grant))
 		}
 	}
+}
+
+// isSubject reports whether an event's subject names person: their sub, or their email address.
+func isSubject(person *gnap.Person, subject map[string]string) bool {
+	if person == nil {
+		return false
+	}
+	if sub := subject["person"]; sub != "" && sub == person.Sub {
+		return true
+	}
+	email := strings.ToLower(strings.TrimSpace(subject["email"]))
+	return email != "" && email == strings.ToLower(strings.TrimSpace(person.Email))
 }
 
 func (d *demoServer) tryClient() *gnap.Client {
@@ -536,7 +559,7 @@ func (d *demoServer) place(w http.ResponseWriter, grant *gnap.Grant, extra strin
 	d.mu.Lock()
 	d.sessions[local] = sessionRecord{person: grant.Subject, grant: grant}
 	d.mu.Unlock()
-	cookies := []string{"gsid=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax"}
+	cookies := []string{"gsid=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax" + d.secure()}
 	if extra != "" {
 		cookies = append(cookies, extra)
 	}
@@ -572,7 +595,7 @@ func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("location", "/")
 	w.Header().Set("cache-control", "no-store")
-	w.Header().Set("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+	w.Header().Set("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"+d.secure())
 	w.WriteHeader(http.StatusSeeOther)
 }
 
@@ -628,22 +651,70 @@ func (d *demoServer) signalsWanted() map[string]any {
 	return ssf
 }
 
-func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
-	d.mu.Lock()
-	d.latest = grant
-	if d.receiver != nil {
-		receiver := d.receiver
-		d.mu.Unlock()
-		receiver.Track(tracked(grant, person))
-		return
+// secure is "; Secure" when the demo is served over https: the public URL says so, or the client's
+// finish URI does.
+func (d *demoServer) secure() string {
+	if strings.HasPrefix(strings.ToLower(d.publicURL), "https:") {
+		return "; Secure"
 	}
+	if client := d.tryClient(); client != nil && client.Config != nil && strings.HasPrefix(strings.ToLower(client.Config.FinishURI), "https:") {
+		return "; Secure"
+	}
+	return ""
+}
+
+// watch tracks a signed-in person on the receiver, starting the receiver at the first sign-in.
+func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
+	if receiver := d.receiverOnce(d.startReceiver); receiver != nil {
+		receiver.Track(tracked(grant, person))
+	}
+}
+
+// receiverOnce answers the running receiver, or starts one with start. Concurrent first sign-ins
+// wait for that one start and share its receiver; a start that fails is tried again at the next
+// sign-in.
+func (d *demoServer) receiverOnce(start func() *gnap.SignalsReceiver) *gnap.SignalsReceiver {
+	d.receiverMu.Lock()
+	defer d.receiverMu.Unlock()
+	d.mu.Lock()
+	running := d.receiver
 	d.mu.Unlock()
+	if running != nil {
+		return running
+	}
+	return start()
+}
+
+// receiverGrant is the application's own client-only grant, requested at the first poll and rotated
+// when it is about to expire. Single-flight: concurrent polls share one request or rotation.
+func (d *demoServer) receiverGrant(client *gnap.Client) (*gnap.Grant, error) {
+	d.ssfMu.Lock()
+	defer d.ssfMu.Unlock()
+	if d.ssfGrant != nil {
+		fresh, err := client.EnsureFresh(d.ssfGrant)
+		if err == nil {
+			d.ssfGrant = fresh
+			return fresh, nil
+		}
+		fmt.Println("ssf: the application's grant could not be rotated; asking for a new one:", err)
+		d.ssfGrant = nil
+	}
+	grant, err := client.RequestClientGrant([]any{"ssf.read", "ssf.manage"})
+	if err != nil {
+		return nil, err
+	}
+	d.ssfGrant = grant
+	return grant, nil
+}
+
+// startReceiver builds and starts the receiver. Called under receiverMu only.
+func (d *demoServer) startReceiver() *gnap.SignalsReceiver {
 	wanted := d.signalsWanted()
 	if wanted == nil {
 		d.mu.Lock()
 		d.receiverState = "not configured (signals are off, or no ssf.transmitter)"
 		d.mu.Unlock()
-		return
+		return nil
 	}
 	interval := 5000
 	switch n := wanted["pollIntervalMs"].(type) {
@@ -659,26 +730,27 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 	transmitter, _ := wanted["transmitter"].(string)
 	client, err := d.gnap()
 	if err != nil {
-		return
+		return nil
 	}
 	tlsOpt, err := client.TLS()
 	if err != nil {
 		fmt.Println("ssf: not started:", err)
-		return
+		return nil
 	}
 	receiver, err := gnap.NewSignalsReceiver(transmitter, func(ids []string, event *gnap.SignalEvent) {
 		d.endTracked(ids)
 	}, gnap.ReceiverOpt{
 		TLS: tlsOpt,
+		// Every transmitter call carries the application's own grant, never a person's: one
+		// person signing out or their grant expiring must not cut the stream off for everybody.
 		Headers: func(request gnap.SSFRequest) map[string]string {
-			d.mu.Lock()
-			latest := d.latest
-			d.mu.Unlock()
-			if latest == nil {
-				return map[string]string{}
-			}
 			current, err := d.gnap()
 			if err != nil {
+				return map[string]string{}
+			}
+			grant, err := d.receiverGrant(current)
+			if err != nil {
+				fmt.Println("ssf: the application's grant:", err)
 				return map[string]string{}
 			}
 			var body *string
@@ -686,7 +758,7 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 				text := request.Body
 				body = &text
 			}
-			headers, err := current.AuthorizationHeaders(latest, request.Method, request.URL, body)
+			headers, err := current.AuthorizationHeaders(grant, request.Method, request.URL, body)
 			if err != nil {
 				return map[string]string{}
 			}
@@ -696,7 +768,7 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 	})
 	if err != nil {
 		fmt.Println("ssf: not started:", err)
-		return
+		return nil
 	}
 	receiver.On("*", d.remember)
 	if client.Config != nil {
@@ -708,13 +780,13 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 		d.mu.Lock()
 		d.receiverState = "not running: " + err.Error()
 		d.mu.Unlock()
-		return
+		return nil
 	}
-	receiver.Track(tracked(grant, person))
 	d.mu.Lock()
 	d.receiver = receiver
-	d.receiverState = fmt.Sprintf("polling stream %v at %s", receiver.Stream["stream_id"], transmitter)
+	d.receiverState = fmt.Sprintf("polling stream %v at %s", receiver.Stream()["stream_id"], transmitter)
 	d.mu.Unlock()
+	return receiver
 }
 
 func tracked(grant *gnap.Grant, person *gnap.Person) gnap.TrackedSession {

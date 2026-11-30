@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -89,6 +90,12 @@ type behavior struct {
 	issSub      string
 	omitToken   bool
 	tooFastSent bool
+	// perGrant gives each grant request its own continuation, so each
+	// finish answers its own subject (user-N), access token and manage URI.
+	perGrant bool
+	grants   int
+	// rotations counts the rotations of each manage URI.
+	rotations map[string]int
 }
 
 type seenCall struct {
@@ -200,14 +207,50 @@ func (s *authStub) serve(w http.ResponseWriter, r *http.Request) {
 	case path == "/jwks":
 		writeJSON(w, 200, map[string]any{"keys": []any{idJWK}})
 	case path == "/gnap" && r.Method == "POST":
+		var request map[string]any
+		_ = json.Unmarshal(raw, &request)
+		if request["interact"] == nil && request["subject"] == nil {
+			// A client-only grant: issued at once, with no subject.
+			writeJSON(w, 200, map[string]any{"access_token": map[string]any{
+				"value": "client-access", "access": []string{"ssf.read", "ssf.manage"}, "expires_in": 3600,
+				"manage": map[string]any{"uri": s.base + "/token/client", "access_token": map[string]any{"value": "client-manage"}},
+			}})
+			return
+		}
 		cont := s.base + "/continue"
 		if b.foreign {
 			cont = "https://evil.example/continue"
 		}
+		contToken := "cont-token"
+		if b.perGrant {
+			s.mu.Lock()
+			s.behavior.grants++
+			contToken = "cont-" + strconv.Itoa(s.behavior.grants)
+			s.mu.Unlock()
+		}
 		writeJSON(w, 200, map[string]any{
 			"instance_id": "instance-1",
 			"interact":    map[string]any{"redirect": s.base + "/interact/1", "finish": "server-nonce"},
-			"continue":    map[string]any{"uri": cont, "wait": 0, "access_token": map[string]any{"value": "cont-token"}},
+			"continue":    map[string]any{"uri": cont, "wait": 0, "access_token": map[string]any{"value": contToken}},
+		})
+	case path == "/continue" && r.Method == "POST" && b.perGrant:
+		n := strings.TrimPrefix(r.Header.Get("authorization"), "GNAP cont-")
+		if _, err := strconv.Atoi(n); err != nil {
+			writeJSON(w, 401, map[string]any{"error": "invalid_token"})
+			return
+		}
+		sub := "user-" + n
+		writeJSON(w, 200, map[string]any{
+			"instance_id": "instance-1",
+			"access_token": map[string]any{
+				"value": "access-" + n, "access": []string{"ssf.read", "ssf.manage"}, "expires_in": 3600,
+				"manage": map[string]any{"uri": s.base + "/token/grant-" + n, "access_token": map[string]any{"value": "manage-" + n}},
+			},
+			"continue": map[string]any{"uri": s.base + "/continue/grant-" + n, "access_token": map[string]any{"value": "cont-next-" + n}},
+			"subject": map[string]any{
+				"sub_ids":    []any{map[string]any{"format": "iss_sub", "iss": s.base, "sub": sub}},
+				"assertions": []any{map[string]any{"format": "id_token", "value": idToken(s.base, b.aud, sub)}},
+			},
 		})
 	case path == "/continue" && r.Method == "POST":
 		if r.Header.Get("authorization") != "GNAP cont-token" {
@@ -243,6 +286,14 @@ func (s *authStub) serve(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 401, map[string]any{"error": "invalid_token"})
 			return
 		}
+		s.mu.Lock()
+		if s.behavior.rotations == nil {
+			s.behavior.rotations = map[string]int{}
+		}
+		s.behavior.rotations[path]++
+		s.mu.Unlock()
+		// Slow enough that concurrent rotations overlap.
+		time.Sleep(20 * time.Millisecond)
 		writeJSON(w, 200, map[string]any{"access_token": map[string]any{
 			"value": "access-2", "expires_in": 3600,
 			"manage": map[string]any{"uri": s.base + "/token/grant-9", "access_token": map[string]any{"value": "manage-2"}},

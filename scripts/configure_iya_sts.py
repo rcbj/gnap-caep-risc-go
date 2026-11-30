@@ -263,6 +263,10 @@ def application_fields(files, key_json, include_key):
     fields["gnapFinishUri"] = [files["finishUri"]]
     fields["gnapInteractionStartModes"] = files["interactionStart"]
     fields["gnapBearerTokens"] = "FALSE"
+    # The demo's Shared Signals receiver polls with the application's own
+    # client-only grant, never a person's; iya-sts issues one without an
+    # interaction only to a trusted client instance (RFC 9635 section 2.3.3).
+    fields["gnapSkipInteraction"] = "TRUE"
     if files.get("displayUri"):
         fields["gnapDisplayUri"] = files["displayUri"]
     fields["oauthAllowedScope"] = files["scopes"]

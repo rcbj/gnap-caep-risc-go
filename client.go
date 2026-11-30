@@ -78,6 +78,18 @@ type Client struct {
 	usedOrder  []string
 	embedded   embeddedPEP
 	revoked    []string
+	// rotations holds one lock per grant being rotated right now, keyed by
+	// its manage URI, so concurrent Rotate or EnsureFresh calls on one
+	// grant rotate it once and share the result.
+	rotationsMu sync.Mutex
+	rotations   map[string]*rotation
+}
+
+type rotation struct {
+	mu   sync.Mutex
+	refs int
+	from string // the manage token the last rotation presented
+	next *Grant // what that rotation returned
 }
 
 // FromFile loads gnap.json and returns a client.
@@ -177,6 +189,26 @@ func (c *Client) RequestGrant() (*GrantResult, error) {
 
 // RequestGrantAccess asks for access, or the configured rights when access is nil. expectedSub is optional.
 func (c *Client) RequestGrantAccess(access []any, expectedSub string, user any) (*GrantResult, error) {
+	return c.requestGrant(access, expectedSub, user, true)
+}
+
+// RequestClientGrant asks for a client-only grant (RFC 9635 section 1.6.2):
+// access for the client acting as itself, such as a Shared Signals receiver,
+// with no interaction and no subject information. The authorization server
+// must issue it at once; one that asks for an interaction is refused. With
+// iya-sts the application needs gnapSkipInteraction TRUE.
+func (c *Client) RequestClientGrant(access []any) (*Grant, error) {
+	result, err := c.requestGrant(access, "", nil, false)
+	if err != nil {
+		return nil, err
+	}
+	if result.Grant == nil {
+		return nil, fail("protocol", "the authorization server wanted an interaction for a client-only grant")
+	}
+	return result.Grant, nil
+}
+
+func (c *Client) requestGrant(access []any, expectedSub string, user any, forPerson bool) (*GrantResult, error) {
 	if err := c.discover(); err != nil {
 		return nil, err
 	}
@@ -200,7 +232,7 @@ func (c *Client) RequestGrantAccess(access []any, expectedSub string, user any) 
 		"access_token": map[string]any{"access": rights},
 		"client":       member,
 	}
-	if c.Config.FinishURI != "" {
+	if forPerson && c.Config.FinishURI != "" {
 		body["interact"] = map[string]any{
 			"start": c.Config.InteractionStart,
 			"finish": map[string]any{
@@ -214,7 +246,7 @@ func (c *Client) RequestGrantAccess(access []any, expectedSub string, user any) 
 	subIDs := append([]string{}, c.subIDs...)
 	assertions := append([]string{}, c.assertions...)
 	c.mu.Unlock()
-	if len(subIDs) > 0 || len(assertions) > 0 {
+	if forPerson && (len(subIDs) > 0 || len(assertions) > 0) {
 		subject := map[string]any{}
 		if len(subIDs) > 0 {
 			subject["sub_id_formats"] = subIDs
@@ -233,7 +265,7 @@ func (c *Client) RequestGrantAccess(access []any, expectedSub string, user any) 
 	}
 	c.rememberInstance(answer)
 	doc, _ := AsMap(answer)
-	if doc != nil && doc["interact"] != nil {
+	if forPerson && doc != nil && doc["interact"] != nil {
 		redirect, err := c.redirectOf(doc)
 		if err != nil {
 			return nil, err
@@ -353,6 +385,47 @@ func (c *Client) Rotate(grant *Grant) (*Grant, error) {
 	if err := c.checkSameOrigin(grant.Manage.URI, "manage.uri"); err != nil {
 		return nil, err
 	}
+	lock, unlock := c.lockRotation(grant.Manage.URI)
+	defer unlock()
+	if lock.next != nil && lock.from == grant.Manage.AccessToken {
+		// Another goroutine rotated this very token while this one waited.
+		return lock.next, nil
+	}
+	next, err := c.rotate(grant)
+	if err != nil {
+		return nil, err
+	}
+	lock.from = grant.Manage.AccessToken
+	lock.next = next
+	return next, nil
+}
+
+// lockRotation takes the lock of one grant's rotation.
+func (c *Client) lockRotation(manageURI string) (*rotation, func()) {
+	c.rotationsMu.Lock()
+	if c.rotations == nil {
+		c.rotations = map[string]*rotation{}
+	}
+	lock := c.rotations[manageURI]
+	if lock == nil {
+		lock = &rotation{}
+		c.rotations[manageURI] = lock
+	}
+	lock.refs++
+	c.rotationsMu.Unlock()
+	lock.mu.Lock()
+	return lock, func() {
+		lock.mu.Unlock()
+		c.rotationsMu.Lock()
+		lock.refs--
+		if lock.refs == 0 {
+			delete(c.rotations, manageURI)
+		}
+		c.rotationsMu.Unlock()
+	}
+}
+
+func (c *Client) rotate(grant *Grant) (*Grant, error) {
 	answer, err := c.signedJSON("POST", grant.Manage.URI, nil, grant.Manage.AccessToken)
 	if err != nil {
 		return nil, err
@@ -532,6 +605,16 @@ func (c *Client) match(digest, interactRef string, allowed []string, useAllow bo
 			delete(c.pending, pending.ID)
 			return nil, &Error{Code: "validation", Msg: "the approval took too long; start again", Context: pending.Context}
 		}
+		// Take the pending grant and record the finish in this same step,
+		// under the lock: a second delivery of this finish, however close
+		// behind, finds it used and never continues the grant again.
+		delete(c.pending, pending.ID)
+		c.used[digest] = struct{}{}
+		c.usedOrder = append(c.usedOrder, digest)
+		if len(c.usedOrder) > 1000 {
+			delete(c.used, c.usedOrder[0])
+			c.usedOrder = c.usedOrder[1:]
+		}
 		return pending, nil
 	}
 	if useAllow {
@@ -540,16 +623,8 @@ func (c *Client) match(digest, interactRef string, allowed []string, useAllow bo
 	return nil, fail("validation", "the interaction hash matches no grant in progress")
 }
 
+// finish continues a pending grant that match has already taken.
 func (c *Client) finish(pending *Pending, interactRef, digest string) (*Finished, error) {
-	c.mu.Lock()
-	delete(c.pending, pending.ID)
-	c.used[digest] = struct{}{}
-	c.usedOrder = append(c.usedOrder, digest)
-	if len(c.usedOrder) > 1000 {
-		delete(c.used, c.usedOrder[0])
-		c.usedOrder = c.usedOrder[1:]
-	}
-	c.mu.Unlock()
 	due := pending.ContinueNotBefore - float64(time.Now().UnixMilli())
 	if due > 0 {
 		capMs := c.Config.MaxWaitSec * 1000

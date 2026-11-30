@@ -10,9 +10,11 @@ The private key stays in this process. The same `gnap.json` shape as the Python 
 docker build --target test .
 ```
 
-The `test` stage and the demo `build` stage each copy `go.mod` and `go.sum` and run `go mod download` with `GOPROXY=https://proxy.golang.org,direct`, so `github.com/rcbj/iya-pep-go` is fetched from the module proxy. The `test` stage then runs `go test ./...` and `go test -tags iyapep ./...` in `golang:1.27`, and the demo is built with `-tags iyapep`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final image is `debian:bookworm-slim` and includes openssl, which makes the client key and can make a PEP key.
+The `test` stage and the demo `build` stage each copy `go.mod` and `go.sum` and run `go mod download` with `GOPROXY=https://proxy.golang.org,direct`, so `github.com/rcbj/iya-pep-go` is fetched from the module proxy. The `test` stage then runs `go test -race ./...` and `go test -race -tags iyapep ./...` in `golang:1.27`, and the demo is built with `-tags iyapep`. GitHub Actions uses that command. Do not run the Go toolchain on the host. The demo image does not run the suite. The final image is `debian:bookworm-slim` and includes openssl, which makes the client key and can make a PEP key.
 
 `python3 scripts/live_iya_sts.py` is the live half. It starts a fresh iya-sts from its `main` branch in memory mode when `IYA_STS_URL` is unset (`IYA_STS_IMAGE` names an iya-sts image to start instead of building one). It copies this checkout to a scratch build context, makes the client key and its self-signed certificate there with openssl in the demo image, and runs the install script `scripts/configure_iya_sts.py` (standard-library Python on the host), which registers the demo and writes the `tlsCa` chain. Then it rebuilds the demo image, checks the image carries that chain and no key, starts it with only the key and certificate mounted, no CA mount and `TLS_CA_REFRESH=0`, signs in, and requires a credential-change event and a session-revoked event on `GET /live-status`. The second event ends the local session. `LIVE_STS_PORT` (default 18560) and `LIVE_DEMO_PORT` (default 18660) choose the ports. It never binds port 3000 or 8081, and it runs no Go on the host. `--pep` (or `LIVE_PEP=1`) passes `--pep central` to the install script, mounts `generated/pep-key.pem` after that image check, and requires `pep.mode` `central` on the signed-in status. The nightly workflow runs the unit suite and this script without `--pep` at 07:14 UTC.
+
+`concurrency_test.go` and `cmd/demo/concurrency_test.go` (`TestConcurrency…`) start goroutines together and repeat: sixteen users getting grants at once and each finishing only their own, one finish continued once, rotation once per grant, Track while the receiver starts, track and untrack of one person against a transmitter, a session-revoked for one user ending only theirs, poll against stop, the demo's `/live-status` for eight users, its receiver started once by concurrent first sign-ins, and its `gsid` cookie over https.
 
 Module path: `github.com/rcbj/gnap-caep-risc-go`. A release happens when the library's files changed since the last release's tag: `release.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published.
 
@@ -39,6 +41,16 @@ done, err := gnapClient.FinishRedirect(query, []string{started.Pending.ID})
 `RequestGrant` returns a redirect and a pending grant. `FinishRedirect` checks the interaction hash against grants this process started, then continues the grant with the key proof. Pass the pending ids this browser was given.
 
 `Resolve` loads the same document without starting a grant.
+
+## Goroutine safety
+
+- **Share one `*gnap.Client` across every request goroutine.** `RequestGrant`, `RequestClientGrant`, `FinishRedirect`, `FinishPush`, `AuthorizationHeaders`, `Call`, `Rotate`, `EnsureFresh` and `Revoke` may run at once. A finish is matched, its pending grant taken and its hash recorded in one step under the client's lock, so the same finish delivered twice continues the grant once.
+- **Rotation is once per grant.** Concurrent `Rotate` or `EnsureFresh` calls for one grant (its manage URI) wait for one rotation and share its result; a caller still holding the grant that was just rotated gets the new one. Keep the grant each call returns: the old access token is spent.
+- **A `Grant` is a value.** Rotation returns a new one and never changes the one it was given.
+- **`client.Config` is read-only after `New` or `FromFile`.**
+- **Share one `*gnap.SignalsReceiver`.** `Track`, `Untrack`, `PollOnce`, `Stream`, `Verify` and `Stop` may run at once with `Start` and the background poll; the transmitter configuration and the stream are written and read under the receiver's lock, and `Stream()` returns a copy. Track and Untrack of one person are serialised under that person's lock, so the transmitter's last word about them is Add Subject exactly while a session of theirs is tracked.
+- **Configure before `Start`.** `SetAddSubjects`, `On` and `UsePep` are called before `Start`. `onEndSessions` and the handlers run on the poll goroutine; take your own lock for state they share with request handlers.
+- **A receiver authenticates as the application.** `RequestClientGrant` asks for a client-only grant (no interaction, no subject); the demo polls with that, rotated with `EnsureFresh`, never with a person's grant. iya-sts issues one only to an application with `gnapSkipInteraction` TRUE, which the install script sets.
 
 ## Signals
 
@@ -72,7 +84,7 @@ With a `pep` section the demo's signed-in pages link `GET /attribute-protected` 
 docker compose up --build
 ```
 
-`PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
+`PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. Each browser has its own session: several people may be signed in at once, a session-revoked ends only the sessions of the person it names, and every signed-in person sees every event. The `gsid` cookie is `Secure` when the demo is served over https. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
 
 The shipped `demo/gnap.json` leaves `signals` on by omitting the key. Key material is `file:` or `env:` and is not in the tree. Register the application with:
 
