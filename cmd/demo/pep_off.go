@@ -18,6 +18,8 @@ func hasPep(*gnap.Client) bool { return false }
 
 func pepView(*gnap.Client) map[string]any { return map[string]any{} }
 
+func pepStatus(*gnap.Client) any { return nil }
+
 func pepDecide(*gnap.Client, *gnap.Grant, string, string, string) (int, string) {
 	return http.StatusForbidden, "this build has no embedded PEP"
 }

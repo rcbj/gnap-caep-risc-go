@@ -193,12 +193,15 @@ func requirePage(t *testing.T, rec *httptest.ResponseRecorder, status int, parts
 func requireCounts(t *testing.T, body, name string, decisions, allowed, refused int) {
 	t.Helper()
 	for _, part := range []string{
-		"<th>decisions</th><td>" + fmt.Sprint(decisions) + "</td>",
-		"<th>allowed</th><td>" + fmt.Sprint(allowed) + "</td>",
-		"<th>refused</th><td>" + fmt.Sprint(refused) + "</td>",
-		"<th>holdsPolicy</th><td>true</td>",
-		"<th>policyCount</th><td>1</td>",
-		"<th>name</th><td>" + name + "</td>",
+		"<th>Decisions</th><td>" + fmt.Sprint(decisions) + "</td>",
+		"<th>Allowed</th><td>" + fmt.Sprint(allowed) + "</td>",
+		"<th>Denied</th><td>" + fmt.Sprint(refused) + "</td>",
+		"<th>Policies held</th><td>1</td>",
+		"<th>Name</th><td>" + name + "</td>",
+		`id="pep-decisions"`,
+		`id="pep-cached-policy"`,
+		`id="pep-the-pep"`,
+		`id="pep-control-plane"`,
 	} {
 		if !strings.Contains(body, part) {
 			t.Fatalf("missing %q in %s", part, body)

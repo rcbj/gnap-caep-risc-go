@@ -15,6 +15,13 @@ func hasPep(client *gnap.Client) bool { return client != nil && client.Pep() != 
 
 func pepView(client *gnap.Client) map[string]any { return gnap.StatusView(client.Pep()) }
 
+func pepStatus(client *gnap.Client) any {
+	if !hasPep(client) {
+		return nil
+	}
+	return client.Pep().Status()
+}
+
 // pepDecide is the HTTP status the PEP chose for the grant's subject (200 for
 // a Permit, 403 for anything else) and why.
 func pepDecide(client *gnap.Client, grant *gnap.Grant, action, resourceType, resourceID string) (int, string) {
