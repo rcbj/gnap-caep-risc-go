@@ -170,7 +170,7 @@ func saveWithRegistrar(t *testing.T, dir, port string) string {
 	t.Helper()
 	doc, _ := json.Marshal(map[string]any{
 		"grantEndpoint": "https://127.0.0.1:" + port + "/gnap",
-		"application":   "gnap-caep-risc-demo",
+		"application":   "gnap-caep-risc-go-demo",
 		"tlsCa":         "generated/idp-ca.pem",
 	})
 	config := filepath.Join(dir, "gnap.json")
@@ -203,7 +203,7 @@ func tlsCaOf(t *testing.T, dir, port string) string {
 	}
 	cfg, err := Resolve(map[string]any{
 		"grantEndpoint": "https://127.0.0.1:" + port + "/gnap",
-		"application":   "gnap-caep-risc-demo",
+		"application":   "gnap-caep-risc-go-demo",
 		"access":        []any{"demo.read"},
 		"signals":       false,
 		"keyProof":      "mtls",

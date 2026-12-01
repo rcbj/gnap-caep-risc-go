@@ -472,7 +472,7 @@ func clientFor(t *testing.T, proof string, extra map[string]any) *Client {
 	body := map[string]any{
 		"grantEndpoint":    as.base + "/gnap",
 		"idTokenIssuer":    as.base,
-		"application":      "gnap-caep-risc-demo",
+		"application":      "gnap-caep-risc-go-demo",
 		"display":          map[string]any{"name": "GNAP CAEP RISC demo", "uri": "http://127.0.0.1:3000/"},
 		"access":           []any{"ssf.read", "ssf.manage"},
 		"subIdFormats":     []any{"iss_sub", "account", "opaque"},
@@ -778,7 +778,7 @@ func TestRefusesBearerBadAudienceAndASubjectThatDoesNotMatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	as.mu.Lock()
-	as.behavior.aud = "gnap-caep-risc-demo"
+	as.behavior.aud = "gnap-caep-risc-go-demo"
 	as.behavior.issSub = "other-user"
 	as.behavior.sub = "user-1"
 	as.mu.Unlock()
@@ -793,7 +793,7 @@ func TestRefusesBearerBadAudienceAndASubjectThatDoesNotMatch(t *testing.T) {
 func TestAcceptsTheApplicationIdentifierAsTheIDTokenAudience(t *testing.T) {
 	as.reset()
 	as.mu.Lock()
-	as.behavior.aud = "gnap-caep-risc-demo"
+	as.behavior.aud = "gnap-caep-risc-go-demo"
 	as.behavior.sub = "user-2"
 	as.mu.Unlock()
 	gnap := clientFor(t, "httpsig", nil)
