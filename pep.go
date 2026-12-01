@@ -146,10 +146,14 @@ func StatusView(built *pep.Pep) map[string]any {
 		mode = built.Config().Mode.AsString()
 	}
 	return map[string]any{
+		"name":           status.Name,
 		"mode":           mode,
 		"registered":     status.Registered,
 		"holdsPolicy":    status.HoldsPolicy,
 		"policyCount":    status.PolicyCount,
+		"decisions":      status.Decisions,
+		"allowed":        status.Allowed,
+		"refused":        status.Refused,
 		"eventsReceived": status.EventsReceived,
 		"syncToken":      status.SyncToken,
 		"lastError":      status.LastError,
