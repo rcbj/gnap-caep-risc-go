@@ -45,6 +45,12 @@ type Config struct {
 	MaxWaitSec         float64
 	TransactionTTLSec  float64
 	SSF                *SSFConfig
+	// AddSubjects is Add Subject and Remove Subject on the receiver. It defaults
+	// to true and is not a member of SSF. signals: false leaves it true.
+	AddSubjects bool
+	// embedded is the embedded PEP (Config.Pep with the iyapep tag). Resolve
+	// builds it and does not start it.
+	embedded embeddedPEP
 }
 
 func boolPtr(v bool) *bool { return &v }
@@ -325,6 +331,7 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 		tlsCA = ReadTrust(str(raw["tlsCa"]), baseDir)
 	}
 	var ssf *SSFConfig
+	addSubjects := true
 	if !signalsOff {
 		rawSSF, _ := AsMap(raw["ssf"])
 		transmitter := ""
@@ -338,6 +345,15 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 		if transmitter != "" {
 			if !strings.HasPrefix(transmitter, "https://") && !strings.HasPrefix(transmitter, "http://") {
 				return nil, fail("config", "ssf.transmitter must be an http(s) URL")
+			}
+			if rawSSF != nil {
+				if _, present := rawSSF["addSubjects"]; present {
+					flag, ok := asBool(rawSSF["addSubjects"])
+					if !ok {
+						return nil, fail("config", "ssf.addSubjects must be true or false")
+					}
+					addSubjects = flag
+				}
 			}
 			ssf = &SSFConfig{Transmitter: transmitter}
 			if rawSSF != nil && truthy(rawSSF["pollIntervalMs"]) {
@@ -376,12 +392,20 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 		MaxWaitSec:         numberOr(raw, "maxWaitSec", 30),
 		TransactionTTLSec:  numberOr(raw, "transactionTtlSec", 600),
 		SSF:                ssf,
+		AddSubjects:        addSubjects,
 	}
 	if classID := str(raw["classId"]); classID != "" {
 		cfg.ClassID = classID
 	}
 	if signalsOff {
 		cfg.Signals = boolPtr(false)
+	}
+	if _, present := raw["pep"]; present {
+		built, err := buildPep(raw["pep"], grantEndpoint, application, ssf != nil, tlsCA, baseDir, key)
+		if err != nil {
+			return nil, err
+		}
+		cfg.embedded = built
 	}
 	return cfg, nil
 }

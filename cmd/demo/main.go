@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/rcbj/gnap-caep-risc-go"
 )
@@ -51,8 +52,9 @@ func publicURL(argv []string) (string, bool) {
 }
 
 type sessionRecord struct {
-	person *gnap.Person
-	grant  *gnap.Grant
+	person  *gnap.Person
+	grant   *gnap.Grant
+	started time.Time
 }
 
 type demoServer struct {
@@ -67,7 +69,14 @@ type demoServer struct {
 	clientErr   string
 	sessions    map[string]sessionRecord
 	receiver    *gnap.SignalsReceiver
-	latest      *gnap.Grant
+	// receiverMu makes the receiver's start one step: concurrent first
+	// sign-ins wait for one start rather than each starting a receiver.
+	receiverMu sync.Mutex
+	// ssfGrant is the application's own client-only grant, which the
+	// receiver polls with; never a person's. ssfMu makes its request and
+	// rotation single-flight.
+	ssfMu    sync.Mutex
+	ssfGrant *gnap.Grant
 	// receiverState and liveEvents are for GET /live-status: the receiver's state, and the type and
 	// jti of each event it accepted. No tokens.
 	receiverState string
@@ -125,8 +134,29 @@ func (d *demoServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		d.callback(w, r)
 	case path == "/logout" && r.Method == http.MethodPost:
 		d.logout(w, r)
+	case path == "/signals/verify" && r.Method == http.MethodPost:
+		d.verify(w, r)
 	case path == "/gnap/push" && r.Method == http.MethodPost:
 		d.push(w, r)
+	case path == "/pep-status" && r.Method == http.MethodGet:
+		d.pepStatus(w, r)
+	case path == "/attribute-protected" && r.Method == http.MethodGet:
+		// attr1 is the resource the policy reads. An empty id is refused before the policy is asked.
+		d.protected(w, r, "read", "attribute-protected", "attr1")
+	case strings.HasPrefix(path, "/orders/"):
+		orderID := strings.TrimPrefix(path, "/orders/")
+		if orderID == "" || strings.Contains(orderID, "/") {
+			d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			d.protected(w, r, "read", "order", orderID)
+		case http.MethodPost:
+			d.protected(w, r, "write", "order", orderID)
+		default:
+			d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
+		}
 	default:
 		d.html(w, 404, "Not found", "<h1>Not found</h1>", nil)
 	}
@@ -156,6 +186,346 @@ func (d *demoServer) html(w http.ResponseWriter, status int, title, body string,
 	}
 	w.WriteHeader(status)
 	_, _ = io.WriteString(w, page)
+}
+
+func (d *demoServer) shell(w http.ResponseWriter, status int, title, body, who string, headers map[string][]string) {
+	links := `<a href="/">Demo home</a>`
+	if d.pepOn() {
+		links += `<a href="/attribute-protected">Attribute-protected</a><a href="/orders/42">Order 42</a>`
+	}
+	label := "Account"
+	if who != "" {
+		label = html.EscapeString(who)
+	}
+	page := "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<title>" + html.EscapeString(title) + "</title>\n<link rel=\"stylesheet\" href=\"/styles.css\">\n</head>\n<body>\n<header><nav class=\"site-nav\">" + links + "</nav><details class=\"acct-menu\"><summary>" + label + "</summary><form action=\"/logout\" method=\"post\"><button type=\"submit\">Sign out</button></form></details></header>\n<main>\n" + body + "\n</main>\n</body>\n</html>\n"
+	d.writePage(w, status, page, headers)
+}
+
+func (d *demoServer) writePage(w http.ResponseWriter, status int, page string, headers map[string][]string) {
+	for name, values := range headers {
+		for _, value := range values {
+			w.Header().Add(name, value)
+		}
+	}
+	if w.Header().Get("content-type") == "" {
+		w.Header().Set("content-type", "text/html; charset=utf-8")
+	}
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, page)
+}
+
+func (d *demoServer) pepOn() bool {
+	return hasPep(d.tryClient())
+}
+
+func subjectLabel(person *gnap.Person) string {
+	if person == nil {
+		return ""
+	}
+	if person.Claims != nil {
+		if username, ok := person.Claims["username"].(string); ok && username != "" {
+			return username
+		}
+	}
+	for _, value := range []string{person.PreferredUsername, person.Email, person.Name} {
+		if value != "" {
+			return value
+		}
+	}
+	if person.Uid != nil && *person.Uid != "" {
+		return *person.Uid
+	}
+	return person.Sub
+}
+
+// historicalRevocation is a session-revoked whose issue time is clearly
+// before this sign-in. A new stream's first poll can deliver that old event
+// for the same person; it must not end the session that just started.
+func historicalRevocation(event *gnap.SignalEvent, record sessionRecord) bool {
+	if event == nil || event.IAT == nil || record.started.IsZero() {
+		return false
+	}
+	return *event.IAT+30 < float64(record.started.Unix())
+}
+
+func sectionTabs(active string) string {
+	return `<nav class="page-tabs" role="tablist" aria-label="Sections">` +
+		tabLink("identity", "Identity", active) +
+		tabLink("events", "CAEP &amp; RISC events", active) +
+		tabLink("pep", "Policy enforcement", active) +
+		`</nav>`
+}
+
+func tabLink(id, label, active string) string {
+	selected := "false"
+	current := ""
+	if id == active {
+		selected = "true"
+		current = ` aria-current="page"`
+	}
+	return `<a class="page-tab" role="tab" href="/?tab=` + id + `" aria-selected="` + selected + `"` + current + `>` + label + `</a>`
+}
+
+func identityPanel(session sessionRecord) string {
+	person := session.person
+	if person == nil {
+		return "<p>Signed in.</p>"
+	}
+	rows := ""
+	for _, row := range [][2]string{
+		{"Subject", person.Sub},
+		{"Email", person.Email},
+		{"Name", person.Name},
+		{"Username", subjectLabel(person)},
+	} {
+		if row[1] == "" {
+			continue
+		}
+		rows += "<tr><th>" + html.EscapeString(row[0]) + "</th><td>" + html.EscapeString(row[1]) + "</td></tr>"
+	}
+	return `<table class="facts">` + rows + `</table>`
+}
+
+func (d *demoServer) eventsPanel(verify string) string {
+	d.mu.Lock()
+	events := append([]map[string]string{}, d.liveEvents...)
+	state := d.receiverState
+	d.mu.Unlock()
+	notice := ""
+	switch verify {
+	case "sent":
+		notice = `<p class="notice">A verification event was requested; it appears below when the transmitter sends it.</p>`
+	case "refused":
+		notice = `<p class="problem">The transmitter refused the verification request.</p>`
+	}
+	items := ""
+	for i := len(events) - 1; i >= 0; i-- {
+		eventType := events[i]["type"]
+		class := ""
+		if strings.Contains(strings.ToLower(eventType), "verification") {
+			class = ` class="log-item"`
+		}
+		items += "<li" + class + "><p>" + html.EscapeString(eventType) + "</p></li>"
+	}
+	if items == "" {
+		items = `<li class="empty">No CAEP or RISC event yet.</li>`
+	}
+	return notice + "<p><small>Shared Signals: " + html.EscapeString(state) + "</small></p>" +
+		`<form id="verify-form" method="post" action="/signals/verify"><button type="submit">Ask for a verification event</button></form>` +
+		`<ul class="log" id="log">` + items + `</ul>`
+}
+
+func (d *demoServer) policyPanel() string {
+	return policyFragment(pepStatus(d.tryClient()))
+}
+
+func policyFragment(status any) string {
+	if status == nil {
+		return "<h2>Policy enforcement</h2><p>No policy enforcement point is configured.</p>"
+	}
+	raw, err := json.Marshal(status)
+	if err != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	var doc map[string]any
+	if json.Unmarshal(raw, &doc) != nil {
+		return "<h2>Policy enforcement</h2><p>The policy enforcement point did not report its status.</p>"
+	}
+	local := false
+	if mode, ok := doc["Mode"].(string); ok && mode == "local" {
+		local = true
+	}
+	decisions := pepRow("Decisions", pepText(doc["Decisions"])) +
+		pepRow("Allowed", pepText(doc["Allowed"])) +
+		pepRow("Denied", pepText(doc["Refused"])) +
+		pepRow("Unavailable (no decision; refused)", pepText(doc["Unavailable"])) +
+		pepRow("Stopped by an obligation", pepText(doc["Undischargeable"])) +
+		pepRow("Mean time per decision", pepMicros(doc["MeanDecisionMicros"])) +
+		pepRow("Slowest decision", pepMicros(doc["MaxDecisionMicros"]))
+	if !local {
+		decisions += pepRow("Permit cache", pepText(doc["PermitCacheEntries"])+" held, "+pepText(doc["PermitCacheHits"])+" answered from it")
+	}
+	held := "— (central mode: iya-sts decides)"
+	if local {
+		held = pepText(doc["PolicyCount"])
+	}
+	policy := pepRow("Policies held", held) +
+		pepRow("Last policy update", pepWhen(doc["SincePolicyUpdate"], true)) +
+		pepRow("Last pull (changed or not)", pepWhen(doc["SinceLastPull"], true)) +
+		pepRow("Next scheduled pull", pepWhen(doc["UntilNextPull"], false)) +
+		pepRow("Pulls", pepText(doc["Pulls"])+" ("+pepText(doc["PullsChanged"])+" brought changes, "+pepText(doc["PullFailures"])+" failed)") +
+		pepRow("Policy-change events", pepText(doc["EventsReceived"])+" acted on, "+pepText(doc["EventsIgnored"])+" for another PEP; last "+pepWhen(doc["SinceLastEvent"], true)) +
+		pepRow("Catalogue claims sent", pepText(doc["CatalogueSubjectProperties"]))
+	if local {
+		policy += pepRow("Policy set version", pepText(doc["SyncToken"]))
+	}
+	policy += pepRow("Catalogue version", pepText(doc["CatalogueToken"]))
+	up := strings.TrimPrefix(pepWhen(doc["Uptime"], false), "in ")
+	thePEP := pepRow("Name", pepText(doc["Name"])) +
+		pepRow("Mode", pepText(doc["Mode"])) +
+		pepRow("Application", pepText(doc["Application"])) +
+		pepRow("iya-sts", pepText(doc["PDPURL"])) +
+		pepRow("Registered", pepText(doc["Registered"])) +
+		pepRow("Running", pepText(doc["Running"])+" (up "+up+")") +
+		pepRow("Policy-change events on the stream", pepText(doc["EventStream"])) +
+		pepRow("Protocol version", pepText(doc["ProtocolVersion"])) +
+		pepRow("Key thumbprint", pepText(doc["KeyThumbprint"]))
+	control := pepRow("Heartbeats", pepText(doc["Heartbeats"])+" ("+pepText(doc["HeartbeatFailures"])+" failed)") +
+		pepRow("Last heartbeat", pepWhen(doc["SinceLastHeartbeat"], true)) +
+		pepRow("Next heartbeat", pepWhen(doc["UntilNextHeartbeat"], false)) +
+		pepRow("Registrations", pepText(doc["Registrations"])) +
+		pepRow("Decision records", pepText(doc["RecordsQueued"])+" queued, "+pepText(doc["RecordsShipped"])+" sent, "+pepText(doc["RecordsDropped"])+" dropped")
+	out := "<h2>Policy enforcement</h2>"
+	if text, ok := doc["LastError"].(string); ok && text != "" {
+		out += `<details class="card pane" id="pep-problems" open><summary><h2>Problems</h2></summary><p class="problem">` + html.EscapeString(text) + `</p></details>`
+	}
+	out += pepPane("pep-decisions", "Decisions", decisions)
+	out += pepPane("pep-cached-policy", "Cached policy", policy)
+	out += pepPane("pep-the-pep", "The PEP", thePEP)
+	out += pepPane("pep-control-plane", "Control plane", control)
+	return out
+}
+
+func pepPane(id, title, rows string) string {
+	return `<details class="card pane" id="` + id + `" open><summary><h2>` + html.EscapeString(title) + `</h2></summary><table class="facts">` + rows + `</table></details>`
+}
+
+func pepRow(label, value string) string {
+	return "<tr><th>" + html.EscapeString(label) + "</th><td>" + html.EscapeString(value) + "</td></tr>"
+}
+
+func pepText(value any) string {
+	switch v := value.(type) {
+	case nil:
+		return "—"
+	case string:
+		if v == "" {
+			return "—"
+		}
+		return v
+	case bool:
+		if v {
+			return "yes"
+		}
+		return "no"
+	case float64:
+		if v == float64(int64(v)) {
+			return fmt.Sprintf("%d", int64(v))
+		}
+		return fmt.Sprint(v)
+	case int:
+		return fmt.Sprintf("%d", v)
+	case int64:
+		return fmt.Sprintf("%d", v)
+	case json.Number:
+		return v.String()
+	default:
+		return fmt.Sprint(v)
+	}
+}
+
+func pepNumber(value any) (int64, bool) {
+	switch n := value.(type) {
+	case float64:
+		return int64(n), true
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case json.Number:
+		i, err := n.Int64()
+		if err != nil {
+			return 0, false
+		}
+		return i, true
+	default:
+		return 0, false
+	}
+}
+
+func pepWhen(value any, ago bool) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	seconds := n / 1000
+	if seconds == 0 {
+		if ago {
+			return "just now"
+		}
+		return "now"
+	}
+	var text string
+	if seconds < 120 {
+		text = fmt.Sprintf("%d s", seconds)
+	} else if seconds < 7200 {
+		text = fmt.Sprintf("%d min %d s", seconds/60, seconds%60)
+	} else {
+		text = fmt.Sprintf("%d h %d min", seconds/3600, (seconds%3600)/60)
+	}
+	if ago {
+		return text + " ago"
+	}
+	return "in " + text
+}
+
+func pepMicros(value any) string {
+	n, ok := pepNumber(value)
+	if !ok {
+		return "—"
+	}
+	if n >= 1000 {
+		return fmt.Sprintf("%.1f ms", float64(n)/1000)
+	}
+	return fmt.Sprintf("%d µs", n)
+}
+
+func verificationCount(events []map[string]string) int {
+	count := 0
+	for _, event := range events {
+		if strings.Contains(strings.ToLower(event["type"]), "verification") {
+			count++
+		}
+	}
+	return count
+}
+
+// verify asks the transmitter for a verification event and waits briefly so
+// the events tab that answers already shows the row.
+func (d *demoServer) verify(w http.ResponseWriter, r *http.Request) {
+	if d.session(r) == nil {
+		w.Header().Set("location", "/")
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusSeeOther)
+		return
+	}
+	d.mu.Lock()
+	before := verificationCount(d.liveEvents)
+	receiver := d.receiver
+	d.mu.Unlock()
+	outcome := "refused"
+	if receiver != nil {
+		if err := receiver.Verify(fmt.Sprintf("demo-%d", time.Now().UnixNano())); err != nil {
+			fmt.Fprintf(os.Stderr, "ssf: verification request refused: %v\n", err)
+		} else {
+			outcome = "sent"
+		}
+	}
+	if outcome == "sent" {
+		deadline := time.Now().Add(20 * time.Second)
+		for time.Now().Before(deadline) {
+			d.mu.Lock()
+			got := verificationCount(d.liveEvents)
+			d.mu.Unlock()
+			if got > before {
+				break
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	w.Header().Set("location", "/?tab=events&verify="+outcome)
+	w.Header().Set("cache-control", "no-store")
+	w.WriteHeader(http.StatusSeeOther)
 }
 
 func (d *demoServer) readRaw() (map[string]any, error) {
@@ -200,7 +570,12 @@ func (d *demoServer) gnap() (*gnap.Client, error) {
 		d.clientErr = err.Error()
 		return nil, err
 	}
-	d.client = gnap.New(cfg)
+	client, err := gnap.New(cfg)
+	if err != nil {
+		d.clientErr = err.Error()
+		return nil, err
+	}
+	d.client = client
 	d.clientErr = ""
 	return d.client, nil
 }
@@ -211,28 +586,97 @@ func (d *demoServer) liveStatus(w http.ResponseWriter, r *http.Request) {
 	var subject any
 	session := d.session(r)
 	if session != nil && session.person != nil {
-		person := session.person
-		for _, value := range []string{person.PreferredUsername, person.Email, person.Name, person.Sub} {
-			if value != "" {
-				subject = value
-				break
-			}
+		if label := subjectLabel(session.person); label != "" {
+			subject = label
 		}
 	}
 	d.mu.Lock()
 	events := append([]map[string]string{}, d.liveEvents...)
 	state := d.receiverState
 	d.mu.Unlock()
-	raw, _ := json.Marshal(map[string]any{
+	body := map[string]any{
 		"signedIn": session != nil,
 		"subject":  subject,
 		"receiver": state,
 		"events":   events,
+	}
+	if client := d.tryClient(); hasPep(client) {
+		body["pep"] = pepView(client)
+	}
+	raw, _ := json.Marshal(body)
+	w.Header().Set("content-type", "application/json")
+	w.Header().Set("cache-control", "no-store")
+	w.WriteHeader(200)
+	_, _ = w.Write(raw)
+}
+
+func (d *demoServer) pepStatus(w http.ResponseWriter, r *http.Request) {
+	if d.session(r) == nil {
+		raw, _ := json.Marshal(map[string]string{"error": "sign in first"})
+		w.Header().Set("content-type", "application/json")
+		w.Header().Set("cache-control", "no-store")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write(raw)
+		return
+	}
+	view := map[string]any{}
+	if client := d.tryClient(); hasPep(client) {
+		view = pepView(client)
+	}
+	mode, _ := view["mode"].(string)
+	raw, _ := json.Marshal(map[string]any{
+		"registered": view["registered"] == true,
+		"mode":       mode,
+		"policy":     map[string]any{"held": view["holdsPolicy"] == true},
 	})
 	w.Header().Set("content-type", "application/json")
 	w.Header().Set("cache-control", "no-store")
 	w.WriteHeader(200)
 	_, _ = w.Write(raw)
+}
+
+func (d *demoServer) protected(w http.ResponseWriter, r *http.Request, action, resourceType, resourceID string) {
+	session := d.session(r)
+	if session == nil {
+		d.html(w, http.StatusUnauthorized, "Sign in first", `<h1>Sign in first</h1><p><a class="button primary" href="/login">Sign in</a></p>`, map[string][]string{"cache-control": {"no-store"}})
+		return
+	}
+	who := subjectLabel(session.person)
+	client, err := d.gnap()
+	if err != nil {
+		d.shell(w, http.StatusForbidden, "Refused", "<h1>Refused</h1><p>"+html.EscapeString(err.Error())+"</p>", who, map[string][]string{"cache-control": {"no-store"}})
+		return
+	}
+	status, decisionWhy := pepDecide(client, session.grant, action, resourceType, resourceID)
+	var text, title string
+	escapedID := html.EscapeString(resourceID)
+	if resourceType == "attribute-protected" {
+		title = "Attribute-protected"
+		if status == 200 {
+			text = "The PEP permitted it: your attr1 is abc123."
+		} else {
+			text = "The PEP denied it."
+		}
+	} else if action == "write" {
+		title = "Order " + resourceID
+		if status != 200 {
+			text = "The PEP denied <code>write</code> on order " + escapedID
+		} else {
+			text = "The PEP permitted read."
+		}
+	} else {
+		title = "Order " + resourceID
+		if status == 200 {
+			text = "The PEP permitted read."
+		} else {
+			text = "The PEP denied it."
+		}
+	}
+	why := ""
+	if status != 200 {
+		why = "<p>" + html.EscapeString(decisionWhy) + "</p>"
+	}
+	d.shell(w, status, title, "<h1>"+html.EscapeString(title)+"</h1><p>"+text+"</p>"+why, who, map[string][]string{"cache-control": {"no-store"}})
 }
 
 // trackedID is the id the receiver knows a session by: the grant id, or the subject.
@@ -268,31 +712,47 @@ func (d *demoServer) endTracked(ids []string) int {
 	return ended
 }
 
-// remember records an accepted event for /live-status. A session-revoked event that ended no tracked
-// session still ends this demo's one local session, if it has exactly one: the event can name the
-// sign-on session by an id the grant did not carry.
+// remember records an accepted event for /live-status; every signed-in user sees every event. A
+// session-revoked event that ended no tracked session (the event can name the sign-on session by an id
+// the grant did not carry) ends the local sessions whose person or email is the event's subject, and
+// nobody else's.
 func (d *demoServer) remember(event *gnap.SignalEvent) {
 	d.mu.Lock()
 	d.liveEvents = append(d.liveEvents, map[string]string{"type": event.Type, "jti": event.JTI})
 	if len(d.liveEvents) > 100 {
 		d.liveEvents = d.liveEvents[len(d.liveEvents)-100:]
 	}
-	var orphan *sessionRecord
-	if event.Type == gnap.EventSessionRevoked && !event.Ended && len(d.sessions) == 1 {
+	var orphans []sessionRecord
+	if event.Type == gnap.EventSessionRevoked && !event.Ended {
 		for local, record := range d.sessions {
-			copied := record
-			orphan = &copied
-			delete(d.sessions, local)
+			if isSubject(record.person, event.Subject) && !historicalRevocation(event, record) {
+				orphans = append(orphans, record)
+				delete(d.sessions, local)
+			}
 		}
 	}
 	receiver := d.receiver
 	d.mu.Unlock()
-	if orphan != nil {
-		fmt.Println("ssf: session-revoked matched no tracked session; ending this demo's one local session")
-		if receiver != nil {
+	if len(orphans) > 0 {
+		fmt.Printf("ssf: session-revoked matched no tracked session; ended %d local session(s) of the person it names\n", len(orphans))
+	}
+	if receiver != nil {
+		for _, orphan := range orphans {
 			receiver.Untrack(trackedID(orphan.grant))
 		}
 	}
+}
+
+// isSubject reports whether an event's subject names person: their sub, or their email address.
+func isSubject(person *gnap.Person, subject map[string]string) bool {
+	if person == nil {
+		return false
+	}
+	if sub := subject["person"]; sub != "" && sub == person.Sub {
+		return true
+	}
+	email := strings.ToLower(strings.TrimSpace(subject["email"]))
+	return email != "" && email == strings.ToLower(strings.TrimSpace(person.Email))
 }
 
 func (d *demoServer) tryClient() *gnap.Client {
@@ -306,13 +766,19 @@ func (d *demoServer) tryClient() *gnap.Client {
 func (d *demoServer) home(w http.ResponseWriter, r *http.Request) {
 	client := d.tryClient()
 	if session := d.session(r); session != nil {
-		who := session.person.Sub
-		if session.person.Email != "" {
-			who = session.person.Email
-		} else if session.person.Name != "" {
-			who = session.person.Name
+		who := subjectLabel(session.person)
+		tab := r.URL.Query().Get("tab")
+		if tab != "events" && tab != "pep" {
+			tab = "identity"
 		}
-		d.html(w, 200, "Signed in", "<h1>Signed in</h1><p>"+html.EscapeString(who)+"</p><form method=\"post\" action=\"/logout\"><button type=\"submit\">Sign out</button></form>", nil)
+		content := identityPanel(*session)
+		if tab == "events" {
+			content = d.eventsPanel(r.URL.Query().Get("verify"))
+		} else if tab == "pep" {
+			content = d.policyPanel()
+		}
+		body := "<h1>Signed in as " + html.EscapeString(who) + "</h1>" + sectionTabs(tab) + `<div role="tabpanel" id="panel">` + content + `</div>`
+		d.shell(w, 200, "Signed in", body, who, map[string][]string{"cache-control": {"no-store"}})
 		return
 	}
 	problem := ""
@@ -397,9 +863,9 @@ func (d *demoServer) callback(w http.ResponseWriter, r *http.Request) {
 func (d *demoServer) place(w http.ResponseWriter, grant *gnap.Grant, extra string) {
 	local := randomToken()
 	d.mu.Lock()
-	d.sessions[local] = sessionRecord{person: grant.Subject, grant: grant}
+	d.sessions[local] = sessionRecord{person: grant.Subject, grant: grant, started: time.Now()}
 	d.mu.Unlock()
-	cookies := []string{"gsid=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax"}
+	cookies := []string{"gsid=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax" + d.secure()}
 	if extra != "" {
 		cookies = append(cookies, extra)
 	}
@@ -420,8 +886,10 @@ func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
 		delete(d.sessions, id)
 		receiver := d.receiver
 		d.mu.Unlock()
-		if ok && receiver != nil && session.grant.GrantID != "" {
-			receiver.Untrack(session.grant.GrantID)
+		if ok && receiver != nil {
+			if id := trackedID(session.grant); id != "" {
+				receiver.Untrack(id)
+			}
 		}
 		if ok {
 			if client, err := d.gnap(); err == nil {
@@ -433,7 +901,7 @@ func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("location", "/")
 	w.Header().Set("cache-control", "no-store")
-	w.Header().Set("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax")
+	w.Header().Set("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"+d.secure())
 	w.WriteHeader(http.StatusSeeOther)
 }
 
@@ -489,22 +957,70 @@ func (d *demoServer) signalsWanted() map[string]any {
 	return ssf
 }
 
-func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
-	d.mu.Lock()
-	d.latest = grant
-	if d.receiver != nil {
-		receiver := d.receiver
-		d.mu.Unlock()
-		receiver.Track(tracked(grant, person))
-		return
+// secure is "; Secure" when the demo is served over https: the public URL says so, or the client's
+// finish URI does.
+func (d *demoServer) secure() string {
+	if strings.HasPrefix(strings.ToLower(d.publicURL), "https:") {
+		return "; Secure"
 	}
+	if client := d.tryClient(); client != nil && client.Config != nil && strings.HasPrefix(strings.ToLower(client.Config.FinishURI), "https:") {
+		return "; Secure"
+	}
+	return ""
+}
+
+// watch tracks a signed-in person on the receiver, starting the receiver at the first sign-in.
+func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
+	if receiver := d.receiverOnce(d.startReceiver); receiver != nil {
+		receiver.Track(tracked(grant, person))
+	}
+}
+
+// receiverOnce answers the running receiver, or starts one with start. Concurrent first sign-ins
+// wait for that one start and share its receiver; a start that fails is tried again at the next
+// sign-in.
+func (d *demoServer) receiverOnce(start func() *gnap.SignalsReceiver) *gnap.SignalsReceiver {
+	d.receiverMu.Lock()
+	defer d.receiverMu.Unlock()
+	d.mu.Lock()
+	running := d.receiver
 	d.mu.Unlock()
+	if running != nil {
+		return running
+	}
+	return start()
+}
+
+// receiverGrant is the application's own client-only grant, requested at the first poll and rotated
+// when it is about to expire. Single-flight: concurrent polls share one request or rotation.
+func (d *demoServer) receiverGrant(client *gnap.Client) (*gnap.Grant, error) {
+	d.ssfMu.Lock()
+	defer d.ssfMu.Unlock()
+	if d.ssfGrant != nil {
+		fresh, err := client.EnsureFresh(d.ssfGrant)
+		if err == nil {
+			d.ssfGrant = fresh
+			return fresh, nil
+		}
+		fmt.Println("ssf: the application's grant could not be rotated; asking for a new one:", err)
+		d.ssfGrant = nil
+	}
+	grant, err := client.RequestClientGrant([]any{"ssf.read", "ssf.manage"})
+	if err != nil {
+		return nil, err
+	}
+	d.ssfGrant = grant
+	return grant, nil
+}
+
+// startReceiver builds and starts the receiver. Called under receiverMu only.
+func (d *demoServer) startReceiver() *gnap.SignalsReceiver {
 	wanted := d.signalsWanted()
 	if wanted == nil {
 		d.mu.Lock()
 		d.receiverState = "not configured (signals are off, or no ssf.transmitter)"
 		d.mu.Unlock()
-		return
+		return nil
 	}
 	interval := 5000
 	switch n := wanted["pollIntervalMs"].(type) {
@@ -520,26 +1036,27 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 	transmitter, _ := wanted["transmitter"].(string)
 	client, err := d.gnap()
 	if err != nil {
-		return
+		return nil
 	}
 	tlsOpt, err := client.TLS()
 	if err != nil {
 		fmt.Println("ssf: not started:", err)
-		return
+		return nil
 	}
 	receiver, err := gnap.NewSignalsReceiver(transmitter, func(ids []string, event *gnap.SignalEvent) {
 		d.endTracked(ids)
 	}, gnap.ReceiverOpt{
 		TLS: tlsOpt,
+		// Every transmitter call carries the application's own grant, never a person's: one
+		// person signing out or their grant expiring must not cut the stream off for everybody.
 		Headers: func(request gnap.SSFRequest) map[string]string {
-			d.mu.Lock()
-			latest := d.latest
-			d.mu.Unlock()
-			if latest == nil {
-				return map[string]string{}
-			}
 			current, err := d.gnap()
 			if err != nil {
+				return map[string]string{}
+			}
+			grant, err := d.receiverGrant(current)
+			if err != nil {
+				fmt.Println("ssf: the application's grant:", err)
 				return map[string]string{}
 			}
 			var body *string
@@ -547,7 +1064,7 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 				text := request.Body
 				body = &text
 			}
-			headers, err := current.AuthorizationHeaders(latest, request.Method, request.URL, body)
+			headers, err := current.AuthorizationHeaders(grant, request.Method, request.URL, body)
 			if err != nil {
 				return map[string]string{}
 			}
@@ -557,21 +1074,25 @@ func (d *demoServer) watch(grant *gnap.Grant, person *gnap.Person) {
 	})
 	if err != nil {
 		fmt.Println("ssf: not started:", err)
-		return
+		return nil
 	}
 	receiver.On("*", d.remember)
+	if client.Config != nil {
+		receiver.SetAddSubjects(client.Config.AddSubjects)
+	}
+	usePep(receiver, client)
 	if err := receiver.Start(); err != nil {
 		fmt.Println("ssf: not started:", err)
 		d.mu.Lock()
 		d.receiverState = "not running: " + err.Error()
 		d.mu.Unlock()
-		return
+		return nil
 	}
-	receiver.Track(tracked(grant, person))
 	d.mu.Lock()
 	d.receiver = receiver
-	d.receiverState = fmt.Sprintf("polling stream %v at %s", receiver.Stream["stream_id"], transmitter)
+	d.receiverState = fmt.Sprintf("polling stream %v at %s", receiver.Stream()["stream_id"], transmitter)
 	d.mu.Unlock()
+	return receiver
 }
 
 func tracked(grant *gnap.Grant, person *gnap.Person) gnap.TrackedSession {

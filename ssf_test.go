@@ -88,6 +88,10 @@ type txState struct {
 	streams       int
 	authorization string
 	base          string
+	// subjects publishes Add Subject and Remove Subject; lastSubject is
+	// what was last asked for each subject's sub or email.
+	subjects    bool
+	lastSubject map[string]string
 }
 
 type txItem struct {
@@ -158,12 +162,34 @@ func startTransmitter(t *testing.T) *txState {
 		}
 		switch {
 		case path == "/.well-known/ssf-configuration" && r.Method == "GET":
-			writeJSON(w, 200, map[string]any{
+			doc := map[string]any{
 				"issuer": state.base, "jwks_uri": state.base + "/jwks",
 				"configuration_endpoint":     state.base + "/ssf/stream",
 				"verification_endpoint":      state.base + "/ssf/verify",
 				"delivery_methods_supported": []string{pollMethod},
-			})
+			}
+			state.mu.Lock()
+			if state.subjects {
+				doc["add_subject_endpoint"] = state.base + "/ssf/add"
+				doc["remove_subject_endpoint"] = state.base + "/ssf/remove"
+			}
+			state.mu.Unlock()
+			writeJSON(w, 200, doc)
+		case path == "/ssf/add" || path == "/ssf/remove":
+			var body map[string]any
+			_ = json.Unmarshal(raw, &body)
+			subject, _ := body["subject"].(map[string]any)
+			who := str(subject["sub"])
+			if who == "" {
+				who = str(subject["email"])
+			}
+			state.mu.Lock()
+			if state.lastSubject == nil {
+				state.lastSubject = map[string]string{}
+			}
+			state.lastSubject[who] = strings.TrimPrefix(path, "/ssf/")
+			state.mu.Unlock()
+			w.WriteHeader(204)
 		case path == "/jwks":
 			writeJSON(w, 200, map[string]any{"keys": []any{ssfJWK}})
 		case path == "/ssf/stream" && r.Method == "GET":
@@ -291,8 +317,8 @@ func TestPollsWithTheGNAPTokenAndAcknowledges(t *testing.T) {
 	created := state.streams
 	auth := state.authorization
 	state.mu.Unlock()
-	if created != 1 || auth != "GNAP app-token" || str(receiver.Stream["stream_id"]) != "s1" {
-		t.Fatalf("created %d auth %s stream %#v", created, auth, receiver.Stream)
+	if created != 1 || auth != "GNAP app-token" || str(receiver.Stream()["stream_id"]) != "s1" {
+		t.Fatalf("created %d auth %s stream %#v", created, auth, receiver.Stream())
 	}
 	mu.Lock()
 	var createBody string

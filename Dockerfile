@@ -2,20 +2,32 @@
 # The demo image below does not run it.
 FROM golang:1.27 AS test
 WORKDIR /src
+COPY go.mod go.sum ./
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN go mod download
 COPY . .
-RUN go test ./...
+# The embedded PEP is optional, compiled only with the iyapep build tag, so
+# the suite runs twice: without the tag (a pep section is refused and nothing
+# links iya-pep-go) and with it (the PEP tests). No PEP test is skipped.
+# -race: the TestConcurrency tests (concurrency_test.go,
+# cmd/demo/concurrency_test.go) rely on the race detector, with and without
+# the tag.
+RUN go test -race ./... && go test -race -tags iyapep ./...
 
 FROM golang:1.27 AS build
 WORKDIR /src
 # Only what the demo binary compiles from, so a new trust chain in demo/ does
-# not rebuild it.
-COPY go.mod ./
+# not rebuild it. The module download is this stage's own, including iya-pep-go.
+COPY go.mod go.sum ./
+ENV GOPROXY=https://proxy.golang.org,direct
+RUN go mod download
 COPY *.go ./
 COPY cmd cmd
-RUN go build -o /out/gnap-demo ./cmd/demo
+# The demo image carries the embedded PEP.
+RUN go build -tags iyapep -o /out/gnap-demo ./cmd/demo
 
 FROM debian:bookworm-slim
-RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates openssl && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=build /out/gnap-demo /app/gnap-demo
 # The demo, and with it tlsCa's file: demo/generated/idp-ca.pem, the iya-sts
