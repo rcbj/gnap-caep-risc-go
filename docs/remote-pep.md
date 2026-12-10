@@ -27,10 +27,10 @@ go build ./...                   # without: nothing links iya-pep-go
 
 - **Without the tag** this library does not import `github.com/rcbj/iya-pep-go`, so an application that does not want the PEP does not link it (`go list -deps` names no `iya-pep-go` package). `Config.Pep()`, `Client.Pep()`, `Decide`, `DecideGrant`, `SubjectFor`, `MakeAccess`, `StatusView`, `WantsEvents` and `SignalsReceiver.UsePep` exist only with the tag; `DefaultPDPURL`, `SubjectID` and `RememberRevoked` exist in both builds. A configuration with a `pep` section is refused by `Resolve`, never ignored, because ignoring it would leave the resources it guards unguarded: `pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`.
 - **One `-tags iyapep` enables it in every rcbj Go library at once**, since a Go build tag is not scoped to a module.
-- **The module is pinned to one commit.** `go.mod` names a pseudo-version, which is a commit, never a branch; `go.sum` holds its hash. There is no `replace` to a local path. To move it:
+- **The module is required by its released version.** `go.mod` names a tagged release of iya-pep-go (`v0.1.0`), never a commit or a branch; `go.sum` holds its hash. There is no `replace` to a local path. To move it:
 
 ```bash
-GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<commit>
+GOPROXY=https://proxy.golang.org,direct go get github.com/rcbj/iya-pep-go@<version>
 ```
 
 - **The images include it.** The Docker `test` stage runs `go test ./...` and then `go test -tags iyapep ./...`, and the demo `build` stage builds with the tag. A fetch that fails is left failed, and the PEP tests do not skip.
