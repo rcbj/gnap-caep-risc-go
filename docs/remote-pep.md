@@ -258,7 +258,7 @@ One command sets it up:
 ADMIN_API_CLIENT_SECRET=… python scripts/configure_iya_sts.py --config demo/gnap.json --pep central   # or --pep (local)
 ```
 
-It registers the client, then does steps 2 to 6: the service account `pep-gnap-demo` (`--pep-name`), a key in `demo/generated/pep-key.pem`, certified and bound to the demo's application, the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy (PolicyId `urn:example:gnapdemo-orders`), which it enforces. The realm root is untouched. It writes `pep` (`name`, `mode`, `assertionKey`) into the configuration. Run again to switch the mode: the account and the key are kept. The policy is written again while its enforced PolicyId is this script's own, and left alone otherwise. The test user gets `attr1=abc123`. Defining that custom attribute uses one token with `admin:read admin:security`. A 403 that names a security administrator is not fatal.
+It registers the client, then does steps 2 to 6: the service account `pep-gnap-caep-risc-go-demo` (`--pep-name`), a key in `demo/generated/pep-key.pem`, certified and bound to the demo's application, the catalogue row `subject.acr` → `urn:example:acr`, and the application's own policy (PolicyId `urn:example:gnapdemo-orders`), which it enforces. The realm root is untouched. It writes `pep` (`name`, `mode`, `assertionKey`) into the configuration. Run again to switch the mode: the account and the key are kept. The policy is written again while its enforced PolicyId is this script's own, and left alone otherwise. The test user gets `attr1=abc123`. Defining that custom attribute uses one token with `admin:read admin:security`. A 403 that names a security administrator is not fatal.
 
 ### Testing the protected pages
 

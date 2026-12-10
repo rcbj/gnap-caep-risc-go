@@ -45,7 +45,7 @@ import (
 // when acr is present, read of attribute-protected when attr1 is abc123, and
 // deny otherwise.
 func TestDemoFlowMatchesThePolicy(t *testing.T) {
-	pdp := startOrdersPDP(t, "pep-gnap-go", "gnap-demo-user")
+	pdp := startOrdersPDP(t, "pep-gnap-go", "gnap-caep-risc-go-demo-user")
 	clientKey, err := gnap.CreateSelfSignedKeyPair("app", nil, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -105,7 +105,7 @@ func TestDemoFlowMatchesThePolicy(t *testing.T) {
 	demo.receiver = receiver
 
 	cookies := map[string]string{}
-	for _, user := range []string{"gnap-demo-user", "gnap-demo-denied"} {
+	for _, user := range []string{"gnap-caep-risc-go-demo-user", "gnap-caep-risc-go-demo-denied"} {
 		person := &gnap.Person{
 			Sub:    "urn:uuid:" + user,
 			Email:  user + "@gnap-demo.test",
@@ -127,54 +127,54 @@ func TestDemoFlowMatchesThePolicy(t *testing.T) {
 		}
 	}
 
-	home := demoAsk(demo, http.MethodGet, "/", cookies["gnap-demo-user"])
+	home := demoAsk(demo, http.MethodGet, "/", cookies["gnap-caep-risc-go-demo-user"])
 	requirePage(t, home, http.StatusOK, []string{
-		"<h1>Signed in as gnap-demo-user</h1>",
+		"<h1>Signed in as gnap-caep-risc-go-demo-user</h1>",
 		`role="tablist"`,
 		`role="tab"`,
 		">Identity<",
 		">CAEP &amp; RISC events<",
 		">Policy enforcement<",
-		"<th>Subject</th><td>urn:uuid:gnap-demo-user</td>",
-		"<th>Email</th><td>gnap-demo-user@gnap-demo.test</td>",
-		"<th>Username</th><td>gnap-demo-user</td>",
+		"<th>Subject</th><td>urn:uuid:gnap-caep-risc-go-demo-user</td>",
+		"<th>Email</th><td>gnap-caep-risc-go-demo-user@gnap-demo.test</td>",
+		"<th>Username</th><td>gnap-caep-risc-go-demo-user</td>",
 	})
-	events := demoAsk(demo, http.MethodGet, "/?tab=events", cookies["gnap-demo-user"])
+	events := demoAsk(demo, http.MethodGet, "/?tab=events", cookies["gnap-caep-risc-go-demo-user"])
 	requirePage(t, events, http.StatusOK, []string{"Ask for a verification event", "No CAEP or RISC event yet."})
 	if strings.Contains(events.Body.String(), `class="log-item"`) {
 		t.Fatalf("an event row before the request: %s", events.Body.String())
 	}
-	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-demo-user"]).Body.String(), "pep-gnap-go", 0, 0, 0)
+	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-caep-risc-go-demo-user"]).Body.String(), "pep-gnap-go", 0, 0, 0)
 
-	asked := demoAsk(demo, http.MethodPost, "/signals/verify", cookies["gnap-demo-user"])
+	asked := demoAsk(demo, http.MethodPost, "/signals/verify", cookies["gnap-caep-risc-go-demo-user"])
 	if asked.Code != http.StatusSeeOther || !strings.Contains(asked.Header().Get("Location"), "verify=sent") {
 		t.Fatalf("verify: %d %s", asked.Code, asked.Header().Get("Location"))
 	}
-	reported := demoAsk(demo, http.MethodGet, "/?tab=events", cookies["gnap-demo-user"])
+	reported := demoAsk(demo, http.MethodGet, "/?tab=events", cookies["gnap-caep-risc-go-demo-user"])
 	body := reported.Body.String()
 	if reported.Code != http.StatusOK || strings.Count(body, `class="log-item"`) != 1 || !strings.Contains(body, gnap.EventVerification) {
 		t.Fatalf("the verification event was not reported as a log row: %d %s", reported.Code, body)
 	}
 
-	attribute := demoAsk(demo, http.MethodGet, "/attribute-protected", cookies["gnap-demo-user"])
+	attribute := demoAsk(demo, http.MethodGet, "/attribute-protected", cookies["gnap-caep-risc-go-demo-user"])
 	requirePage(t, attribute, http.StatusOK, []string{"<h1>Attribute-protected</h1>", "The PEP permitted it: your attr1 is abc123."})
-	order := demoAsk(demo, http.MethodGet, "/orders/42", cookies["gnap-demo-user"])
+	order := demoAsk(demo, http.MethodGet, "/orders/42", cookies["gnap-caep-risc-go-demo-user"])
 	requirePage(t, order, http.StatusOK, []string{"<h1>Order 42</h1>", "The PEP permitted read."})
-	write := demoAsk(demo, http.MethodPost, "/orders/42", cookies["gnap-demo-user"])
+	write := demoAsk(demo, http.MethodPost, "/orders/42", cookies["gnap-caep-risc-go-demo-user"])
 	requirePage(t, write, http.StatusForbidden, []string{"<h1>Order 42</h1>", "The PEP denied <code>write</code> on order 42"})
-	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-demo-user"]).Body.String(), "pep-gnap-go", 3, 2, 1)
-	requireLiveCounts(t, demoAsk(demo, http.MethodGet, "/live-status", cookies["gnap-demo-user"]), 3, 2, 1)
+	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-caep-risc-go-demo-user"]).Body.String(), "pep-gnap-go", 3, 2, 1)
+	requireLiveCounts(t, demoAsk(demo, http.MethodGet, "/live-status", cookies["gnap-caep-risc-go-demo-user"]), 3, 2, 1)
 
-	deniedHome := demoAsk(demo, http.MethodGet, "/", cookies["gnap-demo-denied"])
-	requirePage(t, deniedHome, http.StatusOK, []string{"<h1>Signed in as gnap-demo-denied</h1>", ">Policy enforcement<"})
-	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-demo-denied"]).Body.String(), "pep-gnap-go", 3, 2, 1)
-	deniedAttribute := demoAsk(demo, http.MethodGet, "/attribute-protected", cookies["gnap-demo-denied"])
+	deniedHome := demoAsk(demo, http.MethodGet, "/", cookies["gnap-caep-risc-go-demo-denied"])
+	requirePage(t, deniedHome, http.StatusOK, []string{"<h1>Signed in as gnap-caep-risc-go-demo-denied</h1>", ">Policy enforcement<"})
+	requireCounts(t, demoAsk(demo, http.MethodGet, "/?tab=pep", cookies["gnap-caep-risc-go-demo-denied"]).Body.String(), "pep-gnap-go", 3, 2, 1)
+	deniedAttribute := demoAsk(demo, http.MethodGet, "/attribute-protected", cookies["gnap-caep-risc-go-demo-denied"])
 	requirePage(t, deniedAttribute, http.StatusForbidden, []string{"<h1>Attribute-protected</h1>", "The PEP denied it."})
-	deniedOrder := demoAsk(demo, http.MethodGet, "/orders/42", cookies["gnap-demo-denied"])
+	deniedOrder := demoAsk(demo, http.MethodGet, "/orders/42", cookies["gnap-caep-risc-go-demo-denied"])
 	requirePage(t, deniedOrder, http.StatusOK, []string{"<h1>Order 42</h1>", "The PEP permitted read."})
-	deniedWrite := demoAsk(demo, http.MethodPost, "/orders/42", cookies["gnap-demo-denied"])
+	deniedWrite := demoAsk(demo, http.MethodPost, "/orders/42", cookies["gnap-caep-risc-go-demo-denied"])
 	requirePage(t, deniedWrite, http.StatusForbidden, []string{"The PEP denied <code>write</code> on order 42"})
-	requireLiveCounts(t, demoAsk(demo, http.MethodGet, "/live-status", cookies["gnap-demo-denied"]), 6, 3, 3)
+	requireLiveCounts(t, demoAsk(demo, http.MethodGet, "/live-status", cookies["gnap-caep-risc-go-demo-denied"]), 6, 3, 3)
 }
 
 func requirePage(t *testing.T, rec *httptest.ResponseRecorder, status int, parts []string) {
