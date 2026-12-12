@@ -79,7 +79,7 @@ MIT. Copyright (c) 2026 Iya CyberSecurity Solutions, LLC.
 
 ## Signature algorithms
 
-`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries). `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* lists them.
+The README's [Signature algorithms](README.md#signature-algorithms) section is the one list of what the library verifies (Security Event Tokens and the GNAP `id_token` assertion, through `VerifyCompactJWS`), with its runtime (the standard library, `cloudflare/circl`, decred `secp256k1`). Change it with the code. `sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries); `jwkFitsAlg` decides which JWKs may verify an algorithm. `sig_vectors_test.go` holds the list: it runs the iya-sts interop vectors in `testdata/sig-interop` (regenerate them with `sig-interop-vectors/generate.mjs`) and `TestEveryListedJWSAlgorithmHasAPassingVector` fails when an algorithm in `jwsAlgs` has no passing vector.
 
 ## Releases
 
