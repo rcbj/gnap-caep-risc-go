@@ -18,8 +18,13 @@ type JWS struct {
 var jwsAlgs = []struct{ alg, kty string }{
 	{"RS256", "RSA"}, {"RS384", "RSA"}, {"RS512", "RSA"},
 	{"PS256", "RSA"}, {"PS384", "RSA"}, {"PS512", "RSA"},
-	{"ES256", "EC"}, {"ES384", "EC"}, {"ES512", "EC"},
+	{"ES256", "EC"}, {"ES384", "EC"}, {"ES512", "EC"}, {"ES256K", "EC"},
 	{"EdDSA", "OKP"}, {"Ed25519", "OKP"},
+	{"ML-DSA-44", "AKP"}, {"ML-DSA-65", "AKP"}, {"ML-DSA-87", "AKP"},
+	{"SLH-DSA-SHA2-128s", "AKP"}, {"SLH-DSA-SHAKE-128s", "AKP"},
+	{"ML-DSA-44-ES256", "AKP"}, {"ML-DSA-65-ES256", "AKP"}, {"ML-DSA-65-ES384", "AKP"},
+	{"ML-DSA-87-ES384", "AKP"}, {"ML-DSA-44-Ed25519", "AKP"}, {"ML-DSA-65-Ed25519", "AKP"},
+	{"ML-DSA-87-Ed448", "AKP"},
 }
 
 func supportedJWS() string {
@@ -96,7 +101,8 @@ func VerifyCompactJWS(token string, keys []map[string]any) (*JWS, error) {
 		if kid != "" && str(key["kid"]) != kid {
 			continue
 		}
-		if str(key["kty"]) != kty {
+		// The key type, curve and (for AKP) bound algorithm must fit alg.
+		if !jwkFitsAlg(alg, key) {
 			continue
 		}
 		if use := str(key["use"]); use != "" && use != "sig" {

@@ -185,6 +185,20 @@ func PublicKeyFromJWK(jwk map[string]any) (crypto.PublicKey, error) {
 	case "EC":
 		var curve elliptic.Curve
 		switch str(jwk["crv"]) {
+		case "secp256k1":
+			xb, err := b64urlStrict(str(jwk["x"]), "signature")
+			if err != nil {
+				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+			}
+			yb, err := b64urlStrict(str(jwk["y"]), "signature")
+			if err != nil {
+				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+			}
+			key, err := secp256k1FromXY(xb, yb)
+			if err != nil {
+				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+			}
+			return key, nil
 		case "P-256":
 			curve = elliptic.P256()
 		case "P-384":
@@ -208,10 +222,27 @@ func PublicKeyFromJWK(jwk map[string]any) (crypto.PublicKey, error) {
 		if err != nil {
 			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
 		}
-		if len(raw) != ed25519.PublicKeySize {
-			return nil, fail("signature", "the key "+kid+" cannot be read: bad Ed25519 key")
+		switch str(jwk["crv"]) {
+		case "Ed25519":
+			if len(raw) != ed25519.PublicKeySize {
+				return nil, fail("signature", "the key "+kid+" cannot be read: bad Ed25519 key")
+			}
+			return ed25519.PublicKey(raw), nil
+		case "Ed448":
+			key, err := ed448FromX(raw)
+			if err != nil {
+				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+			}
+			return key, nil
+		default:
+			return nil, fail("signature", "the key "+kid+" cannot be read: unsupported curve")
 		}
-		return ed25519.PublicKey(raw), nil
+	case "AKP":
+		key, err := akpFromJWK(jwk)
+		if err != nil {
+			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+		}
+		return key, nil
 	default:
 		return nil, fmtFail("signature", "the key %s cannot be read: unsupported %s", kid, kty)
 	}
@@ -297,6 +328,12 @@ func SignRaw(key *ClientKey, data []byte) ([]byte, error) {
 	}
 }
 
+// minRSABits is the smallest RSA modulus a signature is accepted from.
+const minRSABits = 2048
+
+var curveAlg = map[elliptic.Curve]string{elliptic.P256(): "ES256", elliptic.P384(): "ES384", elliptic.P521(): "ES512"}
+
+// VerifyRaw checks a JWS signature with a key read by PublicKeyFromJWK.
 func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool {
 	switch pub := public.(type) {
 	case ed25519.PublicKey:
@@ -304,18 +341,25 @@ func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool
 			return false
 		}
 		return ed25519.Verify(pub, data, signature)
+	case ed448PublicKey:
+		return alg == "EdDSA" && verifyEd448(pub, data, signature)
+	case *secp256k1PublicKey:
+		return alg == "ES256K" && verifyES256K(pub, data, signature)
+	case *akpPublicKey:
+		return verifyAKP(pub, alg, data, signature)
 	case *ecdsa.PublicKey:
-		sum, _, err := digest(alg, data)
-		if err != nil || len(signature) == 0 || len(signature)%2 != 0 {
+		if curveAlg[pub.Curve] != alg {
 			return false
 		}
-		size := len(signature) / 2
-		r := new(big.Int).SetBytes(signature[:size])
-		s := new(big.Int).SetBytes(signature[size:])
-		return ecdsa.Verify(pub, sum, r, s)
+		sum, _, err := digest(alg, data)
+		if err != nil {
+			return false
+		}
+		// Fixed-width r || s (RFC 7518 3.4), never DER.
+		return verifyECDSARaw(pub, sum, signature)
 	case *rsa.PublicKey:
 		sum, h, err := digest(alg, data)
-		if err != nil {
+		if err != nil || pub.N.BitLen() < minRSABits || !strings.HasPrefix(alg, "RS") && !strings.HasPrefix(alg, "PS") {
 			return false
 		}
 		if strings.HasPrefix(alg, "PS") {

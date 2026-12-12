@@ -42,6 +42,14 @@ done, err := gnapClient.FinishRedirect(query, []string{started.Pending.ID})
 
 `Resolve` loads the same document without starting a grant.
 
+## Signature algorithms
+
+`VerifyCompactJWS` (Security Event Tokens and the ID token in a GNAP subject) verifies with RS256, RS384, RS512, PS256, PS384, PS512 (an RSA key of at least 2048 bits), ES256, ES384, ES512 (fixed-width `r || s`), ES256K (secp256k1, RFC 8812), `EdDSA` on Ed25519 **and** Ed448 (RFC 8037: the key's `crv` decides, and a key is used only for its own curve), `Ed25519`, ML-DSA-44, ML-DSA-65, ML-DSA-87 (FIPS 204, pure, `kty` `AKP` keys of RFC 9964), SLH-DSA-SHA2-128s and SLH-DSA-SHAKE-128s (FIPS 205, pure), and the composites ML-DSA-44-ES256, ML-DSA-65-ES256, ML-DSA-65-ES384, ML-DSA-87-ES384 and ML-DSA-44-Ed25519 (draft-ietf-jose-pq-composite-sigs-07; the -03 raw ECDSA encodings, `x || y` and `r || s`, are accepted too) and ML-DSA-65-Ed25519 and ML-DSA-87-Ed448 (-03). Both halves of a composite must verify. The key must fit the algorithm: an AKP key's `alg` must name it, and an EC key's `crv` must be its curve. HMAC and `none` are refused.
+
+ML-DSA is Go's own `crypto/mldsa`. Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) (BSD-3-Clause), secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) (ISC); the standard library has neither.
+
+`testdata/sig-interop` holds interop vectors signed by iya-sts (data only). `sig_vectors_test.go` runs every one through `VerifyCompactJWS`, and fails when an algorithm on an allow-list has no vector that verifies.
+
 ## Goroutine safety
 
 - **Share one `*gnap.Client` across every request goroutine.** `RequestGrant`, `RequestClientGrant`, `FinishRedirect`, `FinishPush`, `AuthorizationHeaders`, `Call`, `Rotate`, `EnsureFresh` and `Revoke` may run at once. A finish is matched, its pending grant taken and its hash recorded in one step under the client's lock, so the same finish delivered twice continues the grant once.

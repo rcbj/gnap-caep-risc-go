@@ -77,6 +77,10 @@ MIT. Copyright (c) 2026 Iya CyberSecurity Solutions, LLC.
 
 `develop` and `main` must be the same commit. A release happens when the library's files changed since the last release's tag: `release.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published.
 
+## Signature algorithms
+
+`sigalgs.go` holds ES256K, Ed448, ML-DSA, SLH-DSA and the composite ML-DSA verification (shared, word for word apart from the package line, with the other Go auth libraries). `jwkFitsAlg` decides which JWKs may verify an algorithm. A new algorithm goes on the allow-list only with a vector in `testdata/sig-interop` that verifies; `sig_vectors_test.go` fails otherwise. README *Signature algorithms* lists them.
+
 ## Releases
 
 A Go module publishes through its tag. A release happens when the library's files changed since the last release's tag: `release.yml` takes one patch above the highest published version, publishes it, and creates the matching tag and GitHub Release. A change to tests, the demo, or the docs releases nothing. To choose a version or start a new minor, raise `VERSION`; the version is stamped in CI and is not committed, so the manifests can trail what is published. `release.yml` then asks the module proxy to fetch the version.
