@@ -88,7 +88,7 @@ func secret(raw, base, what string) (string, error) {
 }
 
 func keyValue(raw, base, what string) (string, error) {
-	if strings.HasPrefix(raw, "env:") || strings.HasPrefix(raw, "file:") || strings.Contains(raw, "-----BEGIN") {
+	if strings.HasPrefix(raw, "env:") || strings.HasPrefix(raw, "file:") || strings.Contains(raw, "-----BEGIN") || strings.HasPrefix(strings.TrimSpace(raw), "{") {
 		return secret(raw, base, what)
 	}
 	return readPath(raw, base, what)
@@ -236,10 +236,19 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 	if proofRaw != "" && !containsString(proofs, proofRaw) {
 		return nil, fail("config", "keyProof must be "+strings.Join(proofs, ", ")+", not "+proofRaw)
 	}
-	if str(raw["privateKey"]) == "" {
+	privateRaw := str(raw["privateKey"])
+	if jwk, ok := raw["privateKey"].(map[string]any); ok {
+		// A private JWK given as a JSON object.
+		text, err := Dump(jwk)
+		if err != nil {
+			return nil, failCause("config", "privateKey is not a JWK", err)
+		}
+		privateRaw = text
+	}
+	if privateRaw == "" {
 		return nil, fail("config", "privateKey is required")
 	}
-	privateKey, err := keyValue(str(raw["privateKey"]), baseDir, "the private key")
+	privateKey, err := keyValue(privateRaw, baseDir, "the private key")
 	if err != nil {
 		return nil, err
 	}
@@ -250,7 +259,8 @@ func Resolve(raw map[string]any, baseDir string) (*Config, error) {
 			return nil, err
 		}
 	}
-	key, err := LoadClientKey(privateKey, certificate, proofRaw)
+	keyAlg := strings.TrimSpace(str(raw["keyAlg"]))
+	key, err := LoadClientKeyAlg(privateKey, certificate, proofRaw, keyAlg)
 	if err != nil {
 		return nil, err
 	}

@@ -8,7 +8,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/sha512"
@@ -26,6 +25,9 @@ var certRE = regexp.MustCompile(`-----BEGIN CERTIFICATE-----[\s\S]*?-----END CER
 var b64URLRE = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 
 // ClientKey is the one key this process proves. The private half is not sent.
+// Private is the key object: *rsa.PrivateKey, *ecdsa.PrivateKey,
+// ed25519.PrivateKey, or (for ES256K, Ed448 and the post-quantum keys) the
+// library's own key type.
 type ClientKey struct {
 	Proof    string
 	Private  any
@@ -35,16 +37,39 @@ type ClientKey struct {
 	JWK      map[string]string
 	CertPEM  string
 	ChainPEM string
+	signer   *signingKey
 }
 
+// PrivatePEM is the private key as PKCS #8 PEM.
 func (k *ClientKey) PrivatePEM() (string, error) {
-	der, err := x509.MarshalPKCS8PrivateKey(k.Private)
+	signer, err := k.signingKey()
 	if err != nil {
 		return "", err
 	}
-	return string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
+	return signer.privatePEM()
 }
 
+// signingKey is the key that signs, built from Private for a ClientKey made
+// by hand.
+func (k *ClientKey) signingKey() (*signingKey, error) {
+	if k.signer != nil {
+		return k.signer, nil
+	}
+	switch key := k.Private.(type) {
+	case *rsa.PrivateKey:
+		return signingKeyFromRSA(key)
+	case *ecdsa.PrivateKey:
+		if _, err := curveName(key.Curve); err != nil {
+			return nil, err
+		}
+		return &signingKey{kind: keyKindEC, ec: key}, nil
+	case ed25519.PrivateKey:
+		return &signingKey{kind: keyKindEd25519, ed: key}, nil
+	}
+	return nil, fail("config", "a key of this type is not a GNAP client key this library loads")
+}
+
+// jwkThumbprint is the RFC 7638 thumbprint of a public JWK (AKP: alg, kty, pub).
 func jwkThumbprint(jwk map[string]string) (string, error) {
 	var raw string
 	switch jwk["kty"] {
@@ -54,6 +79,8 @@ func jwkThumbprint(jwk map[string]string) (string, error) {
 		raw = fmt.Sprintf(`{"e":"%s","kty":"RSA","n":"%s"}`, jwk["e"], jwk["n"])
 	case "OKP":
 		raw = fmt.Sprintf(`{"crv":"%s","kty":"OKP","x":"%s"}`, jwk["crv"], jwk["x"])
+	case "AKP":
+		raw = fmt.Sprintf(`{"alg":"%s","kty":"AKP","pub":"%s"}`, jwk["alg"], jwk["pub"])
 	default:
 		return "", fmtFail("config", "a %s key is not a GNAP client key this library loads", jwk["kty"])
 	}
@@ -61,95 +88,18 @@ func jwkThumbprint(jwk map[string]string) (string, error) {
 	return B64URL(sum[:]), nil
 }
 
-func algOf(jwk map[string]string) (string, error) {
-	if alg := jwk["alg"]; alg != "" && alg != "none" {
-		return alg, nil
-	}
-	switch jwk["kty"] {
-	case "EC":
-		switch jwk["crv"] {
-		case "P-256":
-			return "ES256", nil
-		case "P-384":
-			return "ES384", nil
-		case "P-521":
-			return "ES512", nil
-		default:
-			shown := jwk["crv"]
-			if shown == "" {
-				shown = "(none)"
-			}
-			return "", fmtFail("config", "the curve %s has no signature algorithm", shown)
-		}
-	case "RSA":
-		return "RS256", nil
-	case "OKP":
-		return "EdDSA", nil
-	default:
-		return "", fmtFail("config", "a %s key is not a GNAP client key this library loads", jwk["kty"])
-	}
-}
-
+// curveName names a standard-library curve by identity, never by size.
 func curveName(curve elliptic.Curve) (string, error) {
-	switch curve.Params().BitSize {
-	case 256:
+	switch curve {
+	case elliptic.P256():
 		return "P-256", nil
-	case 384:
+	case elliptic.P384():
 		return "P-384", nil
-	case 521:
+	case elliptic.P521():
 		return "P-521", nil
 	default:
 		return "", fail("config", "a key of this type is not a GNAP client key this library loads")
 	}
-}
-
-func unsigned(n *big.Int) []byte {
-	if n.Sign() == 0 {
-		return []byte{0}
-	}
-	return n.Bytes()
-}
-
-func publicJWK(private any) (map[string]string, error) {
-	jwk := map[string]string{}
-	switch key := private.(type) {
-	case *ecdsa.PrivateKey:
-		name, err := curveName(key.Curve)
-		if err != nil {
-			return nil, err
-		}
-		size := (key.Curve.Params().BitSize + 7) / 8
-		x := make([]byte, size)
-		y := make([]byte, size)
-		key.X.FillBytes(x)
-		key.Y.FillBytes(y)
-		jwk["kty"] = "EC"
-		jwk["crv"] = name
-		jwk["x"] = B64URL(x)
-		jwk["y"] = B64URL(y)
-	case *rsa.PrivateKey:
-		jwk["kty"] = "RSA"
-		jwk["n"] = B64URL(unsigned(key.N))
-		jwk["e"] = B64URL(unsigned(big.NewInt(int64(key.E))))
-	case ed25519.PrivateKey:
-		pub := key.Public().(ed25519.PublicKey)
-		jwk["kty"] = "OKP"
-		jwk["crv"] = "Ed25519"
-		jwk["x"] = B64URL(pub)
-	default:
-		return nil, fail("config", "a key of this type is not a GNAP client key this library loads")
-	}
-	alg, err := algOf(jwk)
-	if err != nil {
-		return nil, err
-	}
-	jwk["alg"] = alg
-	thumb, err := jwkThumbprint(jwk)
-	if err != nil {
-		return nil, err
-	}
-	jwk["kid"] = thumb
-	return jwk, nil
 }
 
 func b64urlStrict(value, what string) ([]byte, error) {
@@ -259,7 +209,7 @@ func PublicKeyObject(key *ClientKey) (map[string]any, error) {
 		return nil, fail("config", key.Proof+" needs a JWK")
 	}
 	jwk := map[string]any{"kty": key.JWK["kty"]}
-	for _, name := range []string{"crv", "x", "y", "n", "e"} {
+	for _, name := range []string{"crv", "x", "y", "n", "e", "pub"} {
 		if key.JWK[name] != "" {
 			jwk[name] = key.JWK[name]
 		}
@@ -292,40 +242,23 @@ func digest(alg string, data []byte) ([]byte, crypto.Hash, error) {
 	return sum.Sum(nil), h, nil
 }
 
+// SignRaw makes the JWS signature of data with the key's algorithm (Alg):
+// RS*/PS* with an RSA key, ES256/384/512 on its curve (raw r || s), ES256K,
+// EdDSA on Ed25519 or Ed448, or the AKP key's ML-DSA, SLH-DSA or composite
+// algorithm.
 func SignRaw(key *ClientKey, data []byte) ([]byte, error) {
-	alg := key.Alg
-	switch private := key.Private.(type) {
-	case ed25519.PrivateKey:
-		if alg != "EdDSA" && alg != "Ed25519" {
-			return nil, fmtFail("config", "this library does not sign with %s", alg)
-		}
-		return ed25519.Sign(private, data), nil
-	case *ecdsa.PrivateKey:
-		sum, _, err := digest(alg, data)
-		if err != nil {
-			return nil, err
-		}
-		r, s, err := ecdsa.Sign(rand.Reader, private, sum)
-		if err != nil {
-			return nil, failCause("signature", err.Error(), err)
-		}
-		size := (private.Curve.Params().BitSize + 7) / 8
-		out := make([]byte, size*2)
-		r.FillBytes(out[:size])
-		s.FillBytes(out[size:])
-		return out, nil
-	case *rsa.PrivateKey:
-		sum, h, err := digest(alg, data)
-		if err != nil {
-			return nil, err
-		}
-		if strings.HasPrefix(alg, "PS") {
-			return rsa.SignPSS(rand.Reader, private, h, sum, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h})
-		}
-		return rsa.SignPKCS1v15(rand.Reader, private, h, sum)
-	default:
-		return nil, fail("config", "a key of this type is not a GNAP client key this library loads")
+	signer, err := key.signingKey()
+	if err != nil {
+		return nil, err
 	}
+	if !signer.fits(key.Alg) {
+		return nil, fmtFail("config", "this library does not sign with %s using a %s key", key.Alg, signer.describe())
+	}
+	signature, err := signer.sign(key.Alg, data)
+	if err != nil {
+		return nil, failCause("signature", err.Error(), err)
+	}
+	return signature, nil
 }
 
 // minRSABits is the smallest RSA modulus a signature is accepted from.
@@ -404,51 +337,6 @@ func hmacEqual(a, b []byte) bool {
 	return diff == 0
 }
 
-func publicOf(private any) (crypto.PublicKey, error) {
-	switch key := private.(type) {
-	case *ecdsa.PrivateKey:
-		return &key.PublicKey, nil
-	case *rsa.PrivateKey:
-		return &key.PublicKey, nil
-	case ed25519.PrivateKey:
-		return key.Public().(ed25519.PublicKey), nil
-	default:
-		return nil, fail("config", "a key of this type is not a GNAP client key this library loads")
-	}
-}
-
-func parsePrivate(text string) (any, error) {
-	rest := []byte(text)
-	var last error
-	for {
-		var block *pem.Block
-		block, rest = pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		var key any
-		var err error
-		switch block.Type {
-		case "PRIVATE KEY":
-			key, err = x509.ParsePKCS8PrivateKey(block.Bytes)
-		case "EC PRIVATE KEY":
-			key, err = x509.ParseECPrivateKey(block.Bytes)
-		case "RSA PRIVATE KEY":
-			key, err = x509.ParsePKCS1PrivateKey(block.Bytes)
-		default:
-			continue
-		}
-		if err == nil && key != nil {
-			return key, nil
-		}
-		last = err
-	}
-	if last != nil {
-		return nil, failCause("config", "the private key could not be read: "+last.Error(), last)
-	}
-	return nil, fail("config", "the private key could not be read: no PEM key")
-}
-
 func parseCert(text string) (*x509.Certificate, error) {
 	block, _ := pem.Decode([]byte(text))
 	if block == nil || block.Type != "CERTIFICATE" {
@@ -461,26 +349,43 @@ func parseCert(text string) (*x509.Certificate, error) {
 	return cert, nil
 }
 
+// LoadClientKey reads the client instance key and chooses its algorithm from
+// the key (RS256 for RSA). LoadClientKeyAlg takes an algorithm.
 func LoadClientKey(privatePEM, certificatePEM, proof string) (*ClientKey, error) {
-	private, err := parsePrivate(privatePEM)
+	return LoadClientKeyAlg(privatePEM, certificatePEM, proof, "")
+}
+
+// LoadClientKeyAlg reads the client instance key (PEM: PKCS #8, SEC 1 or
+// PKCS #1; or a private JWK) and the algorithm it signs with: alg when the
+// key can sign it, otherwise an error; the key's default when alg is empty
+// (RS256 for RSA, the curve's ES* for EC, ES256K for secp256k1, EdDSA for
+// Ed25519 and Ed448, and the AKP key's own algorithm). RSA keys under 2048
+// bits, EC curves other than P-256, P-384, P-521 and secp256k1 (named by OID),
+// and X25519/X448 keys are refused.
+func LoadClientKeyAlg(privateKey, certificatePEM, proof, alg string) (*ClientKey, error) {
+	signer, err := parseSigningKey(privateKey)
+	if err != nil {
+		return nil, failCause("config", "the private key could not be read: "+err.Error(), err)
+	}
+	chosenAlg, err := signer.chooseAlg(alg, nil)
+	if err != nil {
+		return nil, failCause("config", "keyAlg: "+err.Error(), err)
+	}
+	jwk := signer.publicJWK()
+	jwk["alg"] = chosenAlg
+	thumb, err := jwkThumbprint(jwk)
 	if err != nil {
 		return nil, err
 	}
-	jwk, err := publicJWK(private)
-	if err != nil {
-		return nil, err
-	}
+	jwk["kid"] = thumb
 	var cert *x509.Certificate
 	if strings.TrimSpace(certificatePEM) != "" {
 		cert, err = parseCert(certificatePEM)
 		if err != nil {
 			return nil, err
 		}
-		pub, err := publicOf(private)
-		if err != nil {
-			return nil, err
-		}
-		if !samePublic(pub, cert.PublicKey) {
+		goKey := signer.goKey()
+		if goKey == nil || !samePublic(goKey.Public(), cert.PublicKey) {
 			return nil, fail("config", "the certificate is not the public half of the private key")
 		}
 	}
@@ -491,6 +396,9 @@ func LoadClientKey(privatePEM, certificatePEM, proof string) (*ClientKey, error)
 		} else {
 			chosen = "httpsig"
 		}
+	}
+	if chosen == "mtls" && signer.goKey() == nil {
+		return nil, fmtFail("config", `keyProof "mtls" needs an RSA, EC P-256/P-384/P-521 or Ed25519 key; a %s key signs only with httpsig or jwsd`, signer.describe())
 	}
 	if chosen == "mtls" && cert == nil {
 		return nil, fail("config", `keyProof "mtls" needs certificate`)
@@ -512,19 +420,14 @@ func LoadClientKey(privatePEM, certificatePEM, proof string) (*ClientKey, error)
 		}
 		sum := sha256.Sum256(cert.Raw)
 		return &ClientKey{
-			Proof: "mtls", Private: private, Thumb: B64URL(sum[:]), Alg: jwk["alg"], Kid: jwk["kid"],
-			JWK: jwk, CertPEM: leaf, ChainPEM: strings.Join(parts, "\n") + "\n",
+			Proof: "mtls", Private: signer.private(), Thumb: B64URL(sum[:]), Alg: chosenAlg, Kid: jwk["kid"],
+			JWK: jwk, CertPEM: leaf, ChainPEM: strings.Join(parts, "\n") + "\n", signer: signer,
 		}, nil
 	}
-	stored := ""
-	if certificatePEM != "" {
-		stored = certificatePEM
-	}
 	return &ClientKey{
-		Proof: chosen, Private: private, Thumb: jwk["kid"], Alg: jwk["alg"], Kid: jwk["kid"],
-		JWK: jwk, CertPEM: stored,
+		Proof: chosen, Private: signer.private(), Thumb: jwk["kid"], Alg: chosenAlg, Kid: jwk["kid"],
+		JWK: jwk, CertPEM: certificatePEM, signer: signer,
 	}, nil
 }
 
-// Keep sha512 referenced for the digest switch on SHA-384/512 via crypto.Hash.
 var _ = sha512.New
