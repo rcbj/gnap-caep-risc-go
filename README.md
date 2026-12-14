@@ -42,6 +42,10 @@ done, err := gnapClient.FinishRedirect(query, []string{started.Pending.ID})
 
 `Resolve` loads the same document without starting a grant.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Goroutine safety
 
 - **Share one `*gnap.Client` across every request goroutine.** `RequestGrant`, `RequestClientGrant`, `FinishRedirect`, `FinishPush`, `AuthorizationHeaders`, `Call`, `Rotate`, `EnsureFresh` and `Revoke` may run at once. A finish is matched, its pending grant taken and its hash recorded in one step under the client's lock, so the same finish delivered twice continues the grant once.
