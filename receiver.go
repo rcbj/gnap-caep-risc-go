@@ -64,7 +64,7 @@ type ReceiverOpt struct {
 	// finalized, STS-GNAP-0541). The application drops what it cached for Headers (a GNAP
 	// application its client-only grant); the receiver then asks Headers again and sends the same
 	// call once more. Without it a 401 is a failed call, as before.
-	OnUnauthorized  func(SSFRequest)
+	OnUnauthorized func(SSFRequest)
 }
 
 type pollFlight struct {
