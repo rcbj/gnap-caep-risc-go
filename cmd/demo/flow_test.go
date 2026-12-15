@@ -236,7 +236,7 @@ func numberOf(value any) float64 {
 func demoAsk(demo *demoServer, method, path, cookie string) *httptest.ResponseRecorder {
 	req := httptest.NewRequest(method, path, nil)
 	if cookie != "" {
-		req.AddCookie(&http.Cookie{Name: "gsid", Value: cookie})
+		req.AddCookie(&http.Cookie{Name: sessionCookie, Value: cookie})
 	}
 	rec := httptest.NewRecorder()
 	demo.ServeHTTP(rec, req)
