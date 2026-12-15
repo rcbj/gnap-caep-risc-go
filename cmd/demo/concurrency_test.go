@@ -99,7 +99,7 @@ func TestConcurrencyLiveStatusIsPerUser(t *testing.T) {
 			<-gate
 			for i := 0; i < 30; i++ {
 				req := httptest.NewRequest(http.MethodGet, "/live-status", nil)
-				req.Header.Set("cookie", "gsid="+cookies[name])
+				req.Header.Set("cookie", sessionCookie+"="+cookies[name])
 				rec := httptest.NewRecorder()
 				d.ServeHTTP(rec, req)
 				var body map[string]any
@@ -166,16 +166,35 @@ func TestConcurrencyFirstSignInsStartOneReceiver(t *testing.T) {
 	}
 }
 
-// The gsid cookie is Secure when the demo is served over https.
+// The session cookie is Secure when the demo is served over https, and named for this repository
+// so another demo on the same host (another port) cannot overwrite it (#53).
 func TestTheSessionCookieIsSecureOverHTTPS(t *testing.T) {
+	if sessionCookie != "gnap_caep_risc_go_sid" || pendingCookie != "gnap_caep_risc_go_pending" {
+		t.Fatalf("cookie names %s %s", sessionCookie, pendingCookie)
+	}
 	for public, want := range map[string]bool{"https://demo.example": true, "http://127.0.0.1:3000": false} {
 		d := newDemo(public, true, "3000")
 		d.clientErr = "not configured in this test"
 		rec := httptest.NewRecorder()
 		d.place(rec, &gnap.Grant{Subject: &gnap.Person{Sub: "urn:uuid:a"}}, "")
 		cookie := rec.Header().Get("set-cookie")
-		if strings.Contains(cookie, "; Secure") != want {
+		if !strings.HasPrefix(cookie, sessionCookie+"=") || strings.Contains(cookie, "; Secure") != want {
 			t.Fatalf("%s: %s", public, cookie)
 		}
+	}
+}
+
+// A 401 from the transmitter drops the receiver's cached grant, so the next Shared Signals call
+// requests a new one (#53).
+func TestA401DropsTheReceiversCachedGrant(t *testing.T) {
+	d := newDemo("http://127.0.0.1:3000", true, "3000")
+	d.ssfGrant = &gnap.Grant{AccessToken: "old"}
+	d.dropReceiverGrant()
+	if d.ssfGrant != nil {
+		t.Fatal("the grant was kept")
+	}
+	d.dropReceiverGrant()
+	if d.ssfGrant != nil {
+		t.Fatal("the grant came back")
 	}
 }

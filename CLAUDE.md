@@ -92,3 +92,9 @@ A Go module publishes through its tag. A release happens when the library's file
 ## Notes another agent kept about this repository
 
 On rcbj's workstation the Grok agent records what it learns about this repository outside the repository: topic files under `~/.grok/memory-v2/` (the iya-sts and id-proto-debugger workspaces hold most of the library and iya-pep notes) and the full text of its sessions in `~/.grok/sessions/session_search.sqlite` (table `session_docs`). Before deciding something was never recorded, search them: `grep -ril TERM ~/.grok/memory-v2/workspaces/*/topics ~/.grok/memory-v2/global/topics`. They may be out of date; check what they say against this repository.
+
+## Transaction identifiers, a 401 on the stream, and the cookie names (#53)
+
+- `scripts/configure_iya_sts.py`'s `make_api` sends an `Iya-Transaction-ID` on every operation `GET /admin-api` marks (`transaction: {"type": "api"}`), created per call with that call's own token, through `scripts/admin_transactions.py` (the same file in every gnap-caep-risc-* repository). It falls back to no header when the index or the create is refused, and stops with advice on `transaction_required`. Never print the identifier or the status handle. `scripts/test_admin_transactions.py` (stubbed HTTP) runs from `install_script_test.go`.
+- `ReceiverOpt.OnUnauthorized`: a 401 from the transmitter calls it, then the same call is sent once more with fresh `Headers`. The demo's hook (`dropReceiverGrant`) drops the cached client-only grant. `ssf_test.go`'s stub transmitter takes only `txState.validToken`.
+- The demo's cookies are `gnap_caep_risc_go_sid` and `gnap_caep_risc_go_pending` (`sessionCookie`, `pendingCookie`): browsers do not separate cookies by port, and generic names let another demo on the host overwrite the sign-in.
