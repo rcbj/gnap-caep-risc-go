@@ -88,6 +88,12 @@ type txState struct {
 	streams       int
 	authorization string
 	base          string
+
+	// validToken is the one Authorization value taken; anything else is 401 (a token the
+	// transmitter no longer takes). polls counts the poll requests, answered or refused.
+	validToken string
+	polls      int
+
 	// subjects publishes Add Subject and Remove Subject; lastSubject is
 	// what was last asked for each subject's sub or email.
 	subjects    bool
@@ -147,7 +153,7 @@ func randomJTI() string {
 func startTransmitter(t *testing.T) *txState {
 	t.Helper()
 	initSSFKeys(t)
-	state := &txState{errs: map[string]map[string]string{}}
+	state := &txState{errs: map[string]map[string]string{}, validToken: "GNAP app-token"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		raw, _ := io.ReadAll(r.Body)
@@ -155,8 +161,12 @@ func startTransmitter(t *testing.T) *txState {
 		state.mu.Lock()
 		state.authorization = r.Header.Get("authorization")
 		auth := state.authorization
+		valid := state.validToken
+		if strings.HasPrefix(path, "/ssf/poll/") {
+			state.polls++
+		}
 		state.mu.Unlock()
-		if auth != "GNAP app-token" && path != "/.well-known/ssf-configuration" && !strings.HasPrefix(path, "/jwks") {
+		if auth != valid && path != "/.well-known/ssf-configuration" && !strings.HasPrefix(path, "/jwks") {
 			writeJSON(w, 401, map[string]any{"error": "invalid_token"})
 			return
 		}
@@ -397,3 +407,111 @@ func TestPollsWithTheGNAPTokenAndAcknowledges(t *testing.T) {
 
 // Keep crypto imported for the RSA signer used by signJWS in this file's tests.
 var _ = crypto.SHA256
+
+// grantCache is the application's own grant as a GNAP demo caches it: one token until the
+// OnUnauthorized hook drops it, then a new one (#53).
+type grantCache struct {
+	mu      sync.Mutex
+	current string
+	issued  int
+}
+
+func (g *grantCache) headers(SSFRequest) map[string]string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.current == "" {
+		g.issued++
+		g.current = "GNAP grant-" + itoa(g.issued)
+	}
+	return map[string]string{"authorization": g.current}
+}
+
+func TestA401GoesToOnUnauthorizedAndThePollSucceedsWithANewGrant(t *testing.T) {
+	state := startTransmitter(t)
+	state.mu.Lock()
+	state.validToken = "GNAP grant-1"
+	state.mu.Unlock()
+	cache := &grantCache{}
+	var told []SSFRequest
+	var ended [][]string
+	var mu sync.Mutex
+	receiver, err := NewSignalsReceiver(state.base, func(ids []string, event *SignalEvent) {
+		mu.Lock()
+		ended = append(ended, append([]string{}, ids...))
+		mu.Unlock()
+	}, ReceiverOpt{
+		Headers: cache.headers,
+		OnUnauthorized: func(request SSFRequest) {
+			mu.Lock()
+			told = append(told, request)
+			mu.Unlock()
+			cache.mu.Lock()
+			cache.current = ""
+			cache.mu.Unlock()
+		},
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.SetAddSubjects(false)
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	receiver.Track(TrackedSession{LocalID: "L-a1", Person: "urn:uuid:alice", IDPSession: "IDP-A1"})
+	if cache.issued != 1 || len(told) != 0 {
+		t.Fatalf("issued %d told %#v", cache.issued, told)
+	}
+	// The transmitter stops taking grant-1 (its grant was finalized) and takes only a new one.
+	state.mu.Lock()
+	state.validToken = "GNAP grant-2"
+	before := state.polls
+	state.mu.Unlock()
+	state.deliver(EventSessionRevoked, map[string]any{
+		"format":  "complex",
+		"user":    map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"},
+		"session": map[string]any{"format": "opaque", "id": "IDP-A1"},
+	}, nil, ssfKey)
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(told) != 1 || told[0].Method != "POST" || !strings.Contains(told[0].URL, "/ssf/poll/") {
+		t.Fatalf("told %#v", told)
+	}
+	state.mu.Lock()
+	polls, auth := state.polls-before, state.authorization
+	state.mu.Unlock()
+	if cache.issued != 2 || polls != 2 || auth != "GNAP grant-2" {
+		t.Fatalf("issued %d polls %d auth %s", cache.issued, polls, auth)
+	}
+	if len(ended) != 1 || len(ended[0]) != 1 || ended[0][0] != "L-a1" {
+		t.Fatalf("ended %#v", ended)
+	}
+}
+
+func TestWithoutOnUnauthorizedA401IsAFailedPoll(t *testing.T) {
+	state := startTransmitter(t)
+	receiver, err := NewSignalsReceiver(state.base, func([]string, *SignalEvent) {}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver.SetAddSubjects(false)
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	state.mu.Lock()
+	state.validToken = "GNAP another"
+	state.mu.Unlock()
+	if _, err := receiver.PollOnce(); err == nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("err %v", err)
+	}
+}

@@ -64,6 +64,8 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 
 `ssf.pollIntervalMs` is the poll interval in milliseconds. `ssf.addSubjects` defaults to true and is stored on the resolved configuration beside `ssf`, not inside it. `false` turns Add Subject and Remove Subject off. Anything else fails with `ssf.addSubjects must be true or false`. With signals off, the default stays true and a value in the file is not read.
 
+**A 401 from the transmitter** means the credential `Headers` supplied is no longer taken: iya-sts answers it for a GNAP token that is unknown, revoked or expired, or whose grant is finalized (STS-GNAP-0541). Set `ReceiverOpt.OnUnauthorized`: it is called with the request, the application drops what it cached for `Headers`, and the receiver asks `Headers` again and sends the same call once more. Without it a 401 is a failed poll, as before. The demo drops its client-only grant there, so the next call requests a new one.
+
 ## Embedded PEP
 
 A `pep` section asks iya-sts whether the person a grant names may do something. The engine is [`iya-pep-go`](https://github.com/rcbj/iya-pep-go), package `pep`. **It is optional, compiled only with the `iyapep` build tag** (`go build -tags iyapep`), as Rust's library has an optional `pep` feature: without the tag nothing links `iya-pep-go`, and a configuration with a `pep` section is refused at load (`pep is configured, and this build has no embedded PEP: build with -tags iyapep (github.com/rcbj/iya-pep-go)`). `go.mod` requires the module by its released version (`v0.1.0`), never by a commit. `Resolve` loads it and does not start it. `New` and `FromFile` start it. [docs/remote-pep.md](docs/remote-pep.md) is the setup.
@@ -90,7 +92,7 @@ The signed-in home page has three tabs: **Identity**, **CAEP & RISC events** (**
 docker compose up --build
 ```
 
-`PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. Each browser has its own session: several people may be signed in at once, a session-revoked ends only the sessions of the person it names, and every signed-in person sees every event. The `gsid` cookie is `Secure` when the demo is served over https. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
+`PORT` defaults to 3000 and is the bind port. Loopback finish and display URLs follow `PORT`. Any other host is left as written. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. Each browser has its own session: several people may be signed in at once, a session-revoked ends only the sessions of the person it names, and every signed-in person sees every event. The session cookie, `gnap_caep_risc_go_sid`, is `Secure` when the demo is served over https; it and the pending grant's `gnap_caep_risc_go_pending` are named for this repository, because browsers do not separate cookies by port and another demo on the same host would otherwise overwrite the sign-in. `GET /live-status` is JSON for the sign-in in this browser and the Shared Signals events the demo has accepted: `signedIn`, `subject`, `receiver`, and events of `type` and `jti`. It does not include tokens. The home page has a sign-in control; `/login` starts a grant, `/callback` finishes it, and `POST /logout` signs out.
 
 The shipped `demo/gnap.json` leaves `signals` on by omitting the key. Key material is `file:` or `env:` and is not in the tree. Register the application with:
 
@@ -102,6 +104,8 @@ docker compose up --build
 The build bakes in the trust chain the install script saved. A test user password the script generates goes to `demo/generated/<user>.password` (mode 0600); it is never printed.
 
 `--dry-run` prints the admin API calls and sends nothing. When the `gnap-demo` container is running, its `PORT` wins over the shell `PORT`.
+
+**Transaction identifiers.** In product mode iya-sts's `transactions.enforce` is `on`, and an operation the management API marks (here `roles/add-member` and `users/set-password`) is refused with `transaction_required` unless the call carries an `Iya-Transaction-ID`. The script reads `GET /admin-api` once and, before each call to a marked operation, creates a one-use identifier (`POST /admin-api/transactions`) with the same token that makes the call. When the index cannot be read or the create is refused (an iya-sts older than rcbj/iya-sts#2761 answers 403 `transaction_forbidden`), the call goes without it, which works under `warn` or `off`; if it is then refused, the script stops and says to run an iya-sts with rcbj/iya-sts#2761 or set the realm's `transactions.enforce` to `warn`. The identifier is never printed. `scripts/admin_transactions.py` does it, and `scripts/test_admin_transactions.py` (run by `go test`) tests it.
 
 ## License
 

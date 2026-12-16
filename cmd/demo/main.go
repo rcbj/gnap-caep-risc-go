@@ -23,6 +23,13 @@ import (
 	"github.com/rcbj/gnap-caep-risc-go"
 )
 
+// The demo's cookie names, unique to this repository: browsers do not separate cookies by port, so
+// two demos on one host under generic names (gsid, gpending) overwrote each other's sign-in (#53).
+const (
+	sessionCookie = "gnap_caep_risc_go_sid"
+	pendingCookie = "gnap_caep_risc_go_pending"
+)
+
 func main() {
 	public, given := publicURL(os.Args[1:])
 	port := os.Getenv("PORT")
@@ -818,13 +825,13 @@ func (d *demoServer) login(w http.ResponseWriter, r *http.Request) {
 		secure = "; Secure"
 	}
 	w.Header().Set("location", started.RedirectURL)
-	w.Header().Set("set-cookie", "gpending="+pending+"; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax"+secure)
+	w.Header().Set("set-cookie", pendingCookie+"="+pending+"; Path=/callback; Max-Age=600; HttpOnly; SameSite=Lax"+secure)
 	w.Header().Set("cache-control", "no-store")
 	w.WriteHeader(http.StatusFound)
 }
 
 func (d *demoServer) callback(w http.ResponseWriter, r *http.Request) {
-	pending := d.unseal(cookieValue(r, "gpending"))
+	pending := d.unseal(cookieValue(r, pendingCookie))
 	var ids []string
 	if pending != nil {
 		if list, ok := pending["ids"].([]any); ok {
@@ -841,7 +848,7 @@ func (d *demoServer) callback(w http.ResponseWriter, r *http.Request) {
 			flat[key] = values[0]
 		}
 	}
-	clear := "gpending=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax"
+	clear := pendingCookie + "=; Path=/callback; Max-Age=0; HttpOnly; SameSite=Lax"
 	client, err := d.gnap()
 	if err != nil {
 		d.html(w, 400, "Sign-in failed", "<h1>Sign-in failed</h1><p>"+html.EscapeString(err.Error())+"</p><p><a href=\"/\">Start again</a></p>", map[string][]string{"set-cookie": {clear}})
@@ -865,7 +872,7 @@ func (d *demoServer) place(w http.ResponseWriter, grant *gnap.Grant, extra strin
 	d.mu.Lock()
 	d.sessions[local] = sessionRecord{person: grant.Subject, grant: grant, started: time.Now()}
 	d.mu.Unlock()
-	cookies := []string{"gsid=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax" + d.secure()}
+	cookies := []string{sessionCookie + "=" + d.seal(map[string]any{"id": local}) + "; Path=/; HttpOnly; SameSite=Lax" + d.secure()}
 	if extra != "" {
 		cookies = append(cookies, extra)
 	}
@@ -878,7 +885,7 @@ func (d *demoServer) place(w http.ResponseWriter, grant *gnap.Grant, extra strin
 }
 
 func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
-	opened := d.unseal(cookieValue(r, "gsid"))
+	opened := d.unseal(cookieValue(r, sessionCookie))
 	if opened != nil {
 		id, _ := opened["id"].(string)
 		d.mu.Lock()
@@ -901,7 +908,7 @@ func (d *demoServer) logout(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("location", "/")
 	w.Header().Set("cache-control", "no-store")
-	w.Header().Set("set-cookie", "gsid=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"+d.secure())
+	w.Header().Set("set-cookie", sessionCookie+"=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"+d.secure())
 	w.WriteHeader(http.StatusSeeOther)
 }
 
@@ -1013,6 +1020,17 @@ func (d *demoServer) receiverGrant(client *gnap.Client) (*gnap.Grant, error) {
 	return grant, nil
 }
 
+// dropReceiverGrant forgets the application's grant after the transmitter answered it 401 (revoked,
+// expired or finalized), so the next Shared Signals call requests a new one.
+func (d *demoServer) dropReceiverGrant() {
+	d.ssfMu.Lock()
+	defer d.ssfMu.Unlock()
+	if d.ssfGrant != nil {
+		fmt.Println("ssf: the transmitter refused the application's grant (401); requesting a new one")
+	}
+	d.ssfGrant = nil
+}
+
 // startReceiver builds and starts the receiver. Called under receiverMu only.
 func (d *demoServer) startReceiver() *gnap.SignalsReceiver {
 	wanted := d.signalsWanted()
@@ -1070,6 +1088,9 @@ func (d *demoServer) startReceiver() *gnap.SignalsReceiver {
 			}
 			return headers
 		},
+		// A 401 means the transmitter no longer takes the cached grant: drop it, and the
+		// receiver's retry asks Headers again, which requests a new one.
+		OnUnauthorized: func(gnap.SSFRequest) { d.dropReceiverGrant() },
 		PollIntervalMs: interval,
 	})
 	if err != nil {
@@ -1109,7 +1130,7 @@ func tracked(grant *gnap.Grant, person *gnap.Person) gnap.TrackedSession {
 }
 
 func (d *demoServer) session(r *http.Request) *sessionRecord {
-	opened := d.unseal(cookieValue(r, "gsid"))
+	opened := d.unseal(cookieValue(r, sessionCookie))
 	if opened == nil {
 		return nil
 	}

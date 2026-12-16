@@ -17,7 +17,7 @@ func TestSignedInPageHasTheThreeTabs(t *testing.T) {
 	demo := newDemo("", false, "3000")
 	cookies := signedIn(demo, "alice")
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req.Header.Set("cookie", "gsid="+cookies["alice"])
+	req.Header.Set("cookie", sessionCookie+"="+cookies["alice"])
 	rec := httptest.NewRecorder()
 	demo.ServeHTTP(rec, req)
 	body := rec.Body.String()

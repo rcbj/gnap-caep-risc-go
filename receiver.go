@@ -59,6 +59,12 @@ type ReceiverOpt struct {
 	PollIntervalMs  int
 	MaxEvents       int
 	Log             Logger
+	// OnUnauthorized is called when the transmitter answers a call 401: the credential Headers
+	// supplied is unknown, revoked or expired (iya-sts says so for a GNAP token whose grant was
+	// finalized, STS-GNAP-0541). The application drops what it cached for Headers (a GNAP
+	// application its client-only grant); the receiver then asks Headers again and sends the same
+	// call once more. Without it a 401 is a failed call, as before.
+	OnUnauthorized func(SSFRequest)
 }
 
 type pollFlight struct {
@@ -76,6 +82,7 @@ type SignalsReceiver struct {
 	transmitter string
 	tls         TLSOpt
 	headers     func(SSFRequest) map[string]string
+	onUnauth    func(SSFRequest)
 	events      []string
 	endOn       []string
 	description string
@@ -138,6 +145,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, *SignalEvent), 
 		transmitter: strings.TrimRight(transmitter, "/"),
 		tls:         opt.TLS,
 		headers:     opt.Headers,
+		onUnauth:    opt.OnUnauthorized,
 		events:      events,
 		endOn:       endOn,
 		description: opt.Description,
@@ -291,6 +299,31 @@ func (r *SignalsReceiver) call(method, rawURL string, body any) (int, string, er
 		}
 		text = &dumped
 	}
+	status, answer, err := r.sendOnce(method, rawURL, text)
+	if err != nil || status != 401 || r.onUnauth == nil {
+		return status, answer, err
+	}
+	// A 401: the application drops the credential Headers supplied, and the same call goes once
+	// more with Headers asked again.
+	req := SSFRequest{Method: method, URL: rawURL}
+	if text != nil {
+		req.Body = *text
+	}
+	r.tellUnauthorized(req)
+	return r.sendOnce(method, rawURL, text)
+}
+
+// tellUnauthorized calls OnUnauthorized; a panic in it is logged, not propagated.
+func (r *SignalsReceiver) tellUnauthorized(req SSFRequest) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			r.log.Error(fmt.Sprintf("ssf: the OnUnauthorized hook panicked: %v", recovered))
+		}
+	}()
+	r.onUnauth(req)
+}
+
+func (r *SignalsReceiver) sendOnce(method, rawURL string, text *string) (int, string, error) {
 	headers := map[string]string{"accept": "application/json"}
 	if r.headers != nil {
 		req := SSFRequest{Method: method, URL: rawURL}
