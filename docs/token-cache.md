@@ -9,7 +9,7 @@ This library does **not** cache grants. `FinishRedirect`, `FinishPush`, `Rotate`
 
 | State | Holds a credential | What protects it |
 |---|---|---|
-| The pending grants (a browser interaction that has not finished) | the continuation access token, the client and server interaction nonces, and the pending grant's `Context` | sealed in memory, keyed by HMAC (below); dropped after `transactionTtlSec` or when finished. The `Pending.ID` the application keeps is an independent random 32-byte value, and the `Pending` it is given carries neither nonce (`ClientNonce` and `ServerNonce` are empty) |
+| The pending grants (a browser interaction that has not finished) | the continuation access token, the client and server interaction nonces | sealed in memory, keyed by HMAC (below); dropped after `transactionTtlSec` or when finished. The `Pending.ID` the application keeps is an independent random 32-byte value, and the `Pending` it is given carries neither nonce (`ClientNonce` and `ServerNonce` are empty) |
 | The finishes already used | no (the interaction hash) | bounded at 1000, at the insert |
 | A rotation in progress (one per manage URI) | the rotated `Grant`, while callers of that rotation wait | released with the last waiter |
 | The Shared Signals receiver's tracked sessions | no (the application's session ids, subject, address, provider session) | sealed in memory under the receiver's own random key; the table and its lookups by subject, address and provider session are keyed by HMAC, never by the identifier; bounded, expired at the read |
@@ -52,5 +52,14 @@ entries under the client's lock and opens them outside it; the entry that
 matches is then taken under the lock, only if it is still the same entry,
 so of several deliveries of one finish exactly one continues the grant.
 
-A pending grant's `Context` must encode as JSON; it is given back as a
-value of the type it was stored with (exported fields only).
+A pending grant's `Context` is the application's own value of any type: it
+is kept by reference in this process's memory, beside the sealed entry, and
+is not encoded. Only the nonces and the continuation access token are sealed.
+
+The receiver's tracked sessions are looked up by address with surrounding
+white space removed and in lower case (`" Alice@Example.com"` and
+`"alice@example.com"` are one address); before, only the case was folded.
+
+Only CAEP `session-revoked` is narrowed to the provider session its subject
+names. Every other event ends all of the person's sessions, even when its
+subject also names one session.

@@ -1141,17 +1141,21 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if subject["idp_session"] != "" {
-		found := r.index.byIDP(subject["idp_session"])
-		if len(found) > 0 || eventType == EventSessionRevoked {
-			return found
-		}
+	// Only session-revoked is about one provider session. Every other
+	// event (account disabled, credential compromise, ...) is about the
+	// person, so it ends all of their sessions even when the subject also
+	// names one session.
+	if eventType == EventSessionRevoked && subject["idp_session"] != "" {
+		return r.index.byIDP(subject["idp_session"])
 	}
 	if subject["person"] != "" {
 		return r.index.byPerson(subject["person"])
 	}
 	if subject["email"] != "" {
 		return r.index.byEmail(subject["email"])
+	}
+	if subject["idp_session"] != "" {
+		return r.index.byIDP(subject["idp_session"])
 	}
 	return nil
 }

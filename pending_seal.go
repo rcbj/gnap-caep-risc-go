@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 )
 
 // The library keeps one kind of state that holds a credential: the grants
@@ -99,34 +98,22 @@ type pendingSecrets struct {
 	ClientNonce string `json:"cn"`
 	ServerNonce string `json:"sn"`
 	ContToken   string `json:"ct"`
-	// Context is the application's own value, kept with the grant: it is
-	// sealed with the rest, and given back as a value of its own type.
-	Context json.RawMessage `json:"cx,omitempty"`
 }
 
 // sealedPending is one entry: the Pending without its secrets, and them.
+//
+// Pending.Context, the application's own value of any type, stays in the
+// stripped Pending by reference, in this process's memory as it always
+// was: it is the application's to keep, and is not encoded.
 type sealedPending struct {
 	pending *Pending
 	box     []byte
-	// contextType is the Go type of Pending.Context, which is not secret,
-	// so that open gives back a value of the same type.
-	contextType reflect.Type
 }
 
 func (s *pendingSealer) seal(slot string, pending *Pending) (sealedPending, error) {
 	secrets := pendingSecrets{ID: pending.ID, ClientNonce: pending.ClientNonce, ServerNonce: pending.ServerNonce}
 	if pending.Continuation != nil {
 		secrets.ContToken = pending.Continuation.AccessToken
-	}
-	var contextType reflect.Type
-	if pending.Context != nil {
-		encoded, err := json.Marshal(pending.Context)
-		if err != nil {
-			return sealedPending{}, errors.New("a pending grant's context must encode as JSON: " + err.Error())
-		}
-		defer wipe(encoded)
-		secrets.Context = encoded
-		contextType = reflect.TypeOf(pending.Context)
 	}
 	plain, err := json.Marshal(secrets)
 	if err != nil {
@@ -140,13 +127,12 @@ func (s *pendingSealer) seal(slot string, pending *Pending) (sealedPending, erro
 	box := append(nonce, s.aead.Seal(nil, nonce, plain, pendingAAD(slot))...)
 	stripped := *pending
 	stripped.ID, stripped.ClientNonce, stripped.ServerNonce = "", "", ""
-	stripped.Context = nil
 	if pending.Continuation != nil {
 		cont := *pending.Continuation
 		cont.AccessToken = ""
 		stripped.Continuation = &cont
 	}
-	return sealedPending{pending: &stripped, box: box, contextType: contextType}, nil
+	return sealedPending{pending: &stripped, box: box}, nil
 }
 
 var errPendingSeal = errors.New("a pending grant did not open")
@@ -168,15 +154,6 @@ func (s *pendingSealer) open(slot string, entry sealedPending) (*Pending, error)
 	}
 	whole := *entry.pending
 	whole.ID, whole.ClientNonce, whole.ServerNonce = secrets.ID, secrets.ClientNonce, secrets.ServerNonce
-	if entry.contextType != nil && len(secrets.Context) > 0 {
-		target := reflect.New(entry.contextType)
-		err := json.Unmarshal(secrets.Context, target.Interface())
-		wipe(secrets.Context)
-		if err != nil {
-			return nil, errPendingSeal
-		}
-		whole.Context = target.Elem().Interface()
-	}
 	if entry.pending.Continuation != nil {
 		cont := *entry.pending.Continuation
 		cont.AccessToken = secrets.ContToken

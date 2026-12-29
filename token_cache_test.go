@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"reflect"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -274,32 +275,66 @@ func TestPendingIDIsNotTheNonce(t *testing.T) {
 	}
 }
 
-// A pending grant's context is sealed with its secrets and comes back as a
-// value of its own type.
-func TestPendingContextIsSealed(t *testing.T) {
+// A pending grant's context is the application's own value of any type:
+// it is kept by reference, not encoded, and comes back as the same value.
+// Only the nonces and the continuation token are sealed.
+func TestPendingContextIsKeptByReference(t *testing.T) {
 	type appState struct {
 		ReturnTo string
-		Basket   int
+		done     chan struct{}
 	}
 	sealer, _ := newPendingSealer()
-	pending := &Pending{ID: "id-c", ClientNonce: "cn", ServerNonce: "sn", Context: appState{ReturnTo: "https://app/secret-path", Basket: 7}}
+	state := &appState{ReturnTo: "https://app/back", done: make(chan struct{})}
+	pending := &Pending{ID: "id-c", ClientNonce: "cn-secret", ServerNonce: "sn-secret", Context: state, Continuation: &Continuation{URI: "https://as/c", AccessToken: "ct-secret"}}
 	slot := sealer.slot(pending.ID)
 	entry, err := sealer.seal(slot, pending)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("a context that does not encode was refused: %v", err)
 	}
-	if entry.pending.Context != nil || bytes.Contains(entry.box, []byte("secret-path")) {
-		t.Fatal("the context is held in the clear")
+	if entry.pending.ClientNonce != "" || entry.pending.ServerNonce != "" || entry.pending.Continuation.AccessToken != "" {
+		t.Fatal("a secret is held in the clear")
 	}
 	got, err := sealer.open(slot, entry)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if state, ok := got.Context.(appState); !ok || state.ReturnTo != "https://app/secret-path" || state.Basket != 7 {
+	if got.Context != any(state) {
 		t.Fatalf("the context came back as %#v", got.Context)
 	}
-	if _, err := sealer.seal(slot, &Pending{ID: "x", Context: make(chan int)}); err == nil {
-		t.Fatal("a context that cannot be encoded was accepted")
+	if got.ClientNonce != "cn-secret" || got.Continuation.AccessToken != "ct-secret" {
+		t.Fatal("the sealed secrets did not come back")
+	}
+}
+
+// Only session-revoked is narrowed to one provider session; every other
+// event ends all of the person's sessions, even when its subject also
+// names one session.
+func TestSessionsForNarrowsOnlySessionRevoked(t *testing.T) {
+	r := &SignalsReceiver{index: newMemoryIndex()}
+	r.index.add(TrackedSession{LocalID: "a1", Person: "alice", Email: "alice@example.com", IDPSession: "sid-1"})
+	r.index.add(TrackedSession{LocalID: "a2", Person: "alice", Email: "alice@example.com", IDPSession: "sid-2"})
+	r.index.add(TrackedSession{LocalID: "b1", Person: "bob", Email: "bob@example.com", IDPSession: "sid-3"})
+	both := map[string]string{"person": "alice", "idp_session": "sid-1"}
+	cases := []struct {
+		event   string
+		subject map[string]string
+		want    []string
+	}{
+		{EventSessionRevoked, both, []string{"a1"}},
+		{EventSessionRevoked, map[string]string{"person": "alice", "idp_session": "sid-none"}, nil},
+		{EventSessionRevoked, map[string]string{"person": "alice"}, []string{"a1", "a2"}},
+		{EventAccountDisabled, both, []string{"a1", "a2"}},
+		{EventCredentialCompromise, both, []string{"a1", "a2"}},
+		{EventSessionsRevoked, both, []string{"a1", "a2"}},
+		{EventAccountPurged, map[string]string{"email": "alice@example.com", "idp_session": "sid-2"}, []string{"a1", "a2"}},
+		{EventAccountDisabled, map[string]string{"idp_session": "sid-3"}, []string{"b1"}},
+	}
+	for i, tc := range cases {
+		got := r.sessionsFor(tc.event, tc.subject)
+		sort.Strings(got)
+		if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%d %s: got %v, want %v", i, tc.event, got, tc.want)
+		}
 	}
 }
 
