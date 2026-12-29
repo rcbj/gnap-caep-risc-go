@@ -9,7 +9,7 @@ This library does **not** cache grants. `FinishRedirect`, `FinishPush`, `Rotate`
 
 | State | Holds a credential | What protects it |
 |---|---|---|
-| The pending grants (a browser interaction that has not finished) | the continuation access token, the client and server interaction nonces | sealed in memory, keyed by HMAC (below); dropped after `transactionTtlSec` or when finished |
+| The pending grants (a browser interaction that has not finished) | the continuation access token, the client and server interaction nonces | sealed in memory, keyed by HMAC (below); dropped after `transactionTtlSec` or when finished. The `Pending.ID` the application keeps is an independent random 32-byte value, and the `Pending` it is given carries neither nonce (`ClientNonce` and `ServerNonce` are empty) |
 | The finishes already used | no (the interaction hash) | bounded at 1000, at the insert |
 | A rotation in progress (one per manage URI) | the rotated `Grant`, while callers of that rotation wait | released with the last waiter |
 | The Shared Signals receiver's tracked sessions | no (the application's session ids, subject, address, provider session) | in memory, bounded, expired at the read |

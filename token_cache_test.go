@@ -6,6 +6,7 @@ package gnap
 import (
 	"bytes"
 	"fmt"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ func TestPendingTableIsSealedAndHashed(t *testing.T) {
 		if entry.pending.ID != "" || entry.pending.ClientNonce != "" || entry.pending.ServerNonce != "" || entry.pending.Continuation.AccessToken != "" {
 			t.Error("a secret is held in the clear")
 		}
-		for _, secret := range []string{pending.ID, pending.ServerNonce, pending.Continuation.AccessToken} {
+		for _, secret := range []string{pending.ID, nonceOf(request), "server-nonce", pending.Continuation.AccessToken} {
 			if bytes.Contains(entry.box, []byte(secret)) {
 				t.Error("the sealed box holds plaintext")
 			}
@@ -154,7 +155,7 @@ func TestRedaction(t *testing.T) {
 	}
 	pem, _ := client.Config.Key.PrivatePEM()
 	values := []any{done.Grant, *done.Grant, done, &pending, pending, client, client.Config.Key, client.Config, done.Grant.Manage, client.sealer}
-	secrets := []string{done.Grant.AccessToken, pending.ID, pending.ServerNonce, pending.Continuation.AccessToken, strings.Split(strings.TrimSpace(pem), "\n")[1]}
+	secrets := []string{done.Grant.AccessToken, pending.ID, nonceOf(request), "server-nonce", pending.Continuation.AccessToken, strings.Split(strings.TrimSpace(pem), "\n")[1]}
 	if done.Grant.Manage != nil {
 		secrets = append(secrets, done.Grant.Manage.AccessToken)
 	}
@@ -189,5 +190,74 @@ func TestHardenProcessIsOptIn(t *testing.T) {
 	}
 	if err := LockMemory(nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// sealedPendingOf opens the client's own entry for a pending id.
+func sealedPendingOf(t *testing.T, c *Client, id string) *Pending {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	slot := c.sealer.slot(id)
+	entry, ok := c.pending[slot]
+	if !ok {
+		t.Fatal("no pending entry under that id")
+	}
+	held, err := c.sealer.open(slot, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return held
+}
+
+// The pending id an application keeps is an independent random value, not
+// the client nonce; the nonces appear in no exported field of what the
+// application is given and in no fmt output, and the finish takes the id
+// unchanged.
+func TestPendingIDIsNotTheNonce(t *testing.T) {
+	as.reset()
+	client := clientFor(t, "httpsig", nil)
+	result, request := started(t, client)
+	nonce := nonceOf(request)
+	given := result.Pending
+	if nonce == "" || given.ID == "" || given.ID == nonce || strings.Contains(given.ID, nonce) {
+		t.Fatal("the pending id is the client nonce")
+	}
+	if raw, err := B64URLDecode(given.ID); err != nil || len(raw) != 32 {
+		t.Fatalf("the pending id is not 32 random bytes: %d %v", len(raw), err)
+	}
+	held := sealedPendingOf(t, client, given.ID)
+	if held.ClientNonce != nonce || held.ID != given.ID {
+		t.Fatal("the sealed entry lost the nonce or the id")
+	}
+	var walk func(v reflect.Value, path string)
+	walk = func(v reflect.Value, path string) {
+		switch v.Kind() {
+		case reflect.Pointer, reflect.Interface:
+			if !v.IsNil() {
+				walk(v.Elem(), path)
+			}
+		case reflect.Struct:
+			for i := 0; i < v.NumField(); i++ {
+				if v.Type().Field(i).IsExported() {
+					walk(v.Field(i), path+"."+v.Type().Field(i).Name)
+				}
+			}
+		case reflect.String:
+			if strings.Contains(v.String(), nonce) || v.String() == "server-nonce" {
+				t.Errorf("%s holds a nonce", path)
+			}
+		}
+	}
+	walk(reflect.ValueOf(result), "GrantResult")
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s", "%q"} {
+		if printed := fmt.Sprintf(verb, result); strings.Contains(printed, nonce) || strings.Contains(printed, "server-nonce") {
+			t.Fatalf("%s printed a nonce", verb)
+		}
+	}
+	digest := finishHash(nonce, "ref-1")
+	done, err := client.FinishRedirect(map[string]string{"hash": digest, "interact_ref": "ref-1"}, []string{given.ID})
+	if err != nil || done.Grant.AccessToken != "access-1" {
+		t.Fatalf("the finish did not take the new id: %v", err)
 	}
 }

@@ -37,7 +37,11 @@ type Grant struct {
 
 // Pending is a grant whose browser interaction has not finished.
 type Pending struct {
-	ID                string
+	// ID is the handle to keep for FinishRedirect: an independent random
+	// value.
+	ID string
+	// ClientNonce and ServerNonce are kept for compatibility and are empty
+	// in a Pending the client returns: the nonces stay inside the client.
 	ClientNonce       string
 	ServerNonce       string
 	HashMethod        string
@@ -547,9 +551,17 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 	if cont.Wait != nil {
 		wait = *cont.Wait
 	}
+	// The pending id is what the application keeps (in a cookie or a URL)
+	// and gives back to FinishRedirect. It is an independent random value,
+	// never the client nonce, which is an input of the interaction-finish
+	// hash and stays sealed in the pending table.
+	idBytes := make([]byte, 32)
+	if _, err := rand.Read(idBytes); err != nil {
+		return nil, failCause("protocol", err.Error(), err)
+	}
 	now := float64(time.Now().UnixMilli())
 	pending := &Pending{
-		ID:                clientNonce,
+		ID:                B64URL(idBytes),
 		ClientNonce:       clientNonce,
 		ServerNonce:       finish,
 		HashMethod:        "sha-256",
@@ -588,7 +600,11 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 		c.order = c.order[1:]
 	}
 	c.mu.Unlock()
-	return pending, nil
+	// What the application is given carries neither nonce: they live only
+	// in the sealed table.
+	given := *pending
+	given.ClientNonce, given.ServerNonce = "", ""
+	return &given, nil
 }
 
 // sealerLocked is the pending table's keys, made on first use. c.mu is held.
