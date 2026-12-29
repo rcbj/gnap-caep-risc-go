@@ -289,4 +289,33 @@ func TestJOSENonCanonicalBase64urlIsRefused(t *testing.T) {
 	if !rows[joseStandard] || !rows[joseIya] {
 		t.Fatalf("the check reached only %v", rows)
 	}
+	// The same for the key's own members.
+	members := 0
+	for _, v := range joseVectors(t) {
+		if v.Expect != "valid" {
+			continue
+		}
+		for _, member := range []string{"n", "e", "x", "y", "pub"} {
+			text, ok := v.JWKS.Keys[0][member].(string)
+			if !ok {
+				continue
+			}
+			changed, ok := bump(text)
+			if !ok {
+				continue
+			}
+			key := map[string]any{}
+			for name, value := range v.JWKS.Keys[0] {
+				key[name] = value
+			}
+			key[member] = changed
+			if _, err := VerifyCompactJWS(v.Token, []map[string]any{key}); err == nil {
+				t.Errorf("%s: the receiver used a key whose %s has a non-canonical last character", v.file, member)
+			}
+			members++
+		}
+	}
+	if members == 0 {
+		t.Fatal("no key member was checked")
+	}
 }
