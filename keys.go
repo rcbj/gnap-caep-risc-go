@@ -10,19 +10,20 @@ import (
 	"crypto/elliptic"
 	"crypto/rsa"
 	"crypto/sha256"
-	"crypto/sha512"
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
 	"math/big"
 	"regexp"
 	"strings"
+
+	"github.com/lestrrat-go/jwx/v4/jwk"
+	"github.com/lestrrat-go/jwx/v4/jws"
 )
 
 var proofs = []string{"mtls", "httpsig", "jwsd"}
 
 var certRE = regexp.MustCompile(`-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----`)
-var b64URLRE = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 
 // ClientKey is the one key this process proves. The private half is not sent.
 // Private is the key object: *rsa.PrivateKey, *ecdsa.PrivateKey,
@@ -103,99 +104,91 @@ func curveName(curve elliptic.Curve) (string, error) {
 }
 
 func b64urlStrict(value, what string) ([]byte, error) {
-	if !b64URLRE.MatchString(value) {
-		return nil, fail("signature", "the JWS "+what+" is not base64url")
-	}
-	raw, err := B64URLDecode(value)
+	raw, err := joseDecode(value)
 	if err != nil {
 		return nil, fail("signature", "the JWS "+what+" is not base64url")
 	}
 	return raw, nil
 }
 
-func PublicKeyFromJWK(jwk map[string]any) (crypto.PublicKey, error) {
-	kty := str(jwk["kty"])
-	kid := str(jwk["kid"])
+// PublicKeyFromJWK reads a public JWK. jwx imports the keys of the standard
+// rows (joseprovider.go): RSA, EC on P-256, P-384 and P-521, OKP Ed25519,
+// returned as the standard library's *rsa.PublicKey, *ecdsa.PublicKey and
+// ed25519.PublicKey; an EC secp256k1 key (ES256K), an OKP Ed448 key and an
+// AKP key are read here, for the iya verifier, never by jwx. Every member is
+// base64url, decoded strictly, before anything else reads it.
+func PublicKeyFromJWK(member map[string]any) (crypto.PublicKey, error) {
+	kty := str(member["kty"])
+	kid := str(member["kid"])
+	cannot := func(err error) error {
+		return failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+	}
+	var members []string
 	switch kty {
 	case "RSA":
-		nb, err := b64urlStrict(str(jwk["n"]), "signature")
-		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-		}
-		eb, err := b64urlStrict(str(jwk["e"]), "signature")
-		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-		}
-		n := new(big.Int).SetBytes(nb)
-		e := int(new(big.Int).SetBytes(eb).Int64())
-		if e < 2 || n.Sign() <= 0 {
-			return nil, fail("signature", "the key "+kid+" cannot be read: bad RSA numbers")
-		}
-		return &rsa.PublicKey{N: n, E: e}, nil
+		members = []string{"n", "e"}
 	case "EC":
-		var curve elliptic.Curve
-		switch str(jwk["crv"]) {
-		case "secp256k1":
-			xb, err := b64urlStrict(str(jwk["x"]), "signature")
-			if err != nil {
-				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-			}
-			yb, err := b64urlStrict(str(jwk["y"]), "signature")
-			if err != nil {
-				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-			}
-			key, err := secp256k1FromXY(xb, yb)
-			if err != nil {
-				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-			}
-			return key, nil
-		case "P-256":
-			curve = elliptic.P256()
-		case "P-384":
-			curve = elliptic.P384()
-		case "P-521":
-			curve = elliptic.P521()
+		switch str(member["crv"]) {
+		case "P-256", "P-384", "P-521", "secp256k1":
 		default:
 			return nil, fail("signature", "the key "+kid+" cannot be read: unsupported curve")
 		}
-		xb, err := b64urlStrict(str(jwk["x"]), "signature")
-		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-		}
-		yb, err := b64urlStrict(str(jwk["y"]), "signature")
-		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-		}
-		return &ecdsa.PublicKey{Curve: curve, X: new(big.Int).SetBytes(xb), Y: new(big.Int).SetBytes(yb)}, nil
+		members = []string{"x", "y"}
 	case "OKP":
-		raw, err := b64urlStrict(str(jwk["x"]), "signature")
-		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-		}
-		switch str(jwk["crv"]) {
-		case "Ed25519":
-			if len(raw) != ed25519.PublicKeySize {
-				return nil, fail("signature", "the key "+kid+" cannot be read: bad Ed25519 key")
-			}
-			return ed25519.PublicKey(raw), nil
-		case "Ed448":
-			key, err := ed448FromX(raw)
-			if err != nil {
-				return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
-			}
-			return key, nil
+		switch str(member["crv"]) {
+		case "Ed25519", "Ed448":
 		default:
 			return nil, fail("signature", "the key "+kid+" cannot be read: unsupported curve")
 		}
+		members = []string{"x"}
 	case "AKP":
-		key, err := akpFromJWK(jwk)
+		key, err := akpFromJWK(member)
 		if err != nil {
-			return nil, failCause("signature", "the key "+kid+" cannot be read: "+err.Error(), err)
+			return nil, cannot(err)
 		}
 		return key, nil
 	default:
 		return nil, fmtFail("signature", "the key %s cannot be read: unsupported %s", kid, kty)
 	}
+	decoded := map[string][]byte{}
+	for _, name := range members {
+		raw, err := b64urlStrict(str(member[name]), "signature")
+		if err != nil {
+			return nil, cannot(err)
+		}
+		decoded[name] = raw
+	}
+	switch {
+	case kty == "RSA":
+		n := new(big.Int).SetBytes(decoded["n"])
+		e := new(big.Int).SetBytes(decoded["e"])
+		if !e.IsInt64() || e.Int64() < 2 || n.Sign() <= 0 {
+			return nil, fail("signature", "the key "+kid+" cannot be read: bad RSA numbers")
+		}
+	case kty == "EC" && str(member["crv"]) == "secp256k1":
+		key, err := secp256k1FromXY(decoded["x"], decoded["y"])
+		if err != nil {
+			return nil, cannot(err)
+		}
+		return key, nil
+	case kty == "OKP" && str(member["crv"]) == "Ed448":
+		key, err := ed448FromX(decoded["x"])
+		if err != nil {
+			return nil, cannot(err)
+		}
+		return key, nil
+	case kty == "OKP" && len(decoded["x"]) != ed25519.PublicKeySize:
+		return nil, fail("signature", "the key "+kid+" cannot be read: bad Ed25519 key")
+	}
+	imported, err := joseStandardKey(member, 0)
+	if err != nil {
+		return nil, cannot(err)
+	}
+	exported, err := jwk.Export[any](imported)
+	if err != nil {
+		return nil, cannot(err)
+	}
+	return exported, nil
 }
 
 func PublicKeyObject(key *ClientKey) (map[string]any, error) {
@@ -217,29 +210,6 @@ func PublicKeyObject(key *ClientKey) (map[string]any, error) {
 	jwk["alg"] = key.Alg
 	jwk["kid"] = key.Kid
 	return map[string]any{"proof": key.Proof, "jwk": jwk}, nil
-}
-
-func hashFor(alg string) (crypto.Hash, error) {
-	switch alg {
-	case "ES256", "RS256", "PS256":
-		return crypto.SHA256, nil
-	case "ES384", "RS384", "PS384":
-		return crypto.SHA384, nil
-	case "ES512", "RS512", "PS512":
-		return crypto.SHA512, nil
-	default:
-		return 0, fmtFail("config", "this library does not sign with %s", alg)
-	}
-}
-
-func digest(alg string, data []byte) ([]byte, crypto.Hash, error) {
-	h, err := hashFor(alg)
-	if err != nil {
-		return nil, 0, err
-	}
-	sum := h.New()
-	_, _ = sum.Write(data)
-	return sum.Sum(nil), h, nil
 }
 
 // SignRaw makes the JWS signature of data with the key's algorithm (Alg):
@@ -264,44 +234,63 @@ func SignRaw(key *ClientKey, data []byte) ([]byte, error) {
 // minRSABits is the smallest RSA modulus a signature is accepted from.
 const minRSABits = 2048
 
-var curveAlg = map[elliptic.Curve]string{elliptic.P256(): "ES256", elliptic.P384(): "ES384", elliptic.P521(): "ES512"}
-
-// VerifyRaw checks a JWS signature with a key read by PublicKeyFromJWK.
+// VerifyRaw checks a JWS signature with a key read by PublicKeyFromJWK, by
+// the row of jwsProviders that alg and the key name (joseprovider.go): a
+// standard row by jwx's verifier, after this library's checks (the key type
+// and curve bound to alg, RSA of 2048 bits or more), an AKP ML-DSA key
+// imported by jwx first; an iya row (ES256K, SLH-DSA, the composites, EdDSA
+// on an Ed448 key) by sigalgs.go directly. An algorithm that is not in the table
+// is refused.
 func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool {
+	fits := false
+	verifyWith := public
 	switch pub := public.(type) {
-	case ed25519.PublicKey:
-		if alg != "EdDSA" && alg != "Ed25519" {
-			return false
-		}
-		return ed25519.Verify(pub, data, signature)
 	case ed448PublicKey:
-		return alg == "EdDSA" && verifyEd448(pub, data, signature)
+		if alg != "EdDSA" || jwsProviderOf(alg, "Ed448") != joseIya {
+			return false
+		}
+		return verifyEd448(pub, data, signature)
 	case *secp256k1PublicKey:
-		return alg == "ES256K" && verifyES256K(pub, data, signature)
+		if alg != "ES256K" || jwsProviderOf(alg, "secp256k1") != joseIya {
+			return false
+		}
+		return pub.VerifyJOSE(alg, data, signature)
 	case *akpPublicKey:
-		return verifyAKP(pub, alg, data, signature)
+		switch jwsProviderOf(alg, "") {
+		case joseIya:
+			return pub.VerifyJOSE(alg, data, signature)
+		case joseStandard:
+			if pub.Alg != alg {
+				return false
+			}
+			imported, err := joseStandardKey(map[string]any{
+				"kty": "AKP", "alg": pub.Alg, "pub": B64URL(pub.Pub),
+			}, minRSABits)
+			if err != nil {
+				return false
+			}
+			fits = joseKeyFits(alg, imported, minRSABits)
+			verifyWith = imported
+		}
+	case ed25519.PublicKey:
+		fits = alg == "EdDSA" || alg == "Ed25519"
 	case *ecdsa.PublicKey:
-		if curveAlg[pub.Curve] != alg {
-			return false
-		}
-		sum, _, err := digest(alg, data)
-		if err != nil {
-			return false
-		}
-		// Fixed-width r || s (RFC 7518 3.4), never DER.
-		return verifyECDSARaw(pub, sum, signature)
+		// The curve by name: P-256, P-384 or P-521 (ES256K is an iya row,
+		// on a secp256k1PublicKey, above).
+		want := map[string]string{"ES256": "P-256", "ES384": "P-384", "ES512": "P-521"}[alg]
+		fits = want != "" && pub.Curve.Params().Name == want
 	case *rsa.PublicKey:
-		sum, h, err := digest(alg, data)
-		if err != nil || pub.N.BitLen() < minRSABits || !strings.HasPrefix(alg, "RS") && !strings.HasPrefix(alg, "PS") {
-			return false
-		}
-		if strings.HasPrefix(alg, "PS") {
-			return rsa.VerifyPSS(pub, h, sum, signature, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash, Hash: h}) == nil
-		}
-		return rsa.VerifyPKCS1v15(pub, h, sum, signature) == nil
-	default:
+		fits = pub.N.BitLen() >= minRSABits && (strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"))
+	}
+	if !fits || jwsProviderOf(alg, "") != joseStandard {
 		return false
 	}
+	algorithm, err := joseAlgorithm(alg)
+	if err != nil {
+		return false
+	}
+	verifier, err := jws.VerifierFor(algorithm)
+	return err == nil && verifier.Verify(verifyWith, data, signature) == nil
 }
 
 func certBlocks(text string) []string {
@@ -429,5 +418,3 @@ func LoadClientKeyAlg(privateKey, certificatePEM, proof, alg string) (*ClientKey
 		JWK: jwk, CertPEM: certificatePEM, signer: signer,
 	}, nil
 }
-
-var _ = sha512.New
