@@ -115,8 +115,8 @@ func b64urlStrict(value, what string) ([]byte, error) {
 // rows (joseprovider.go): RSA, EC on P-256, P-384 and P-521, OKP Ed25519,
 // returned as the standard library's *rsa.PublicKey, *ecdsa.PublicKey and
 // ed25519.PublicKey; an EC secp256k1 key (ES256K), an OKP Ed448 key and an
-// AKP key are read here, for the iya verifier, never by jwx. Every member is base64url, decoded
-// strictly, before anything else reads it.
+// AKP key are read here, for the iya verifier, never by jwx. Every member is
+// base64url, decoded strictly, before anything else reads it.
 func PublicKeyFromJWK(member map[string]any) (crypto.PublicKey, error) {
 	kty := str(member["kty"])
 	kid := str(member["kid"])
