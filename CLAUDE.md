@@ -51,6 +51,10 @@ The live driver logs each sign-in request by a fixed label, never its URL, and p
 
 `PORT` defaults to 3000 and is the bind port. Loopback redirect and finish URLs follow `PORT`. `PUBLIC_URL` or `--public-url` replaces the origin and keeps the path. `GET /healthz` returns `ok`. `GET /live-status` returns `signedIn`, `subject`, `receiver`, and each accepted event's `type` and `jti`; it carries no tokens. A session-revoked event ends the cookie sessions whose grant the receiver tracked; one that matched no tracked session still ends the demo's only local session. `ssf.pollIntervalMs` is a millisecond interval.
 
+## State the library keeps (#57)
+
+`docs/token-cache.md` is the one description. The library caches no grant. The pending table (`c.pending`, keyed by `pendingSealer.slot`, an HMAC of the pending id) holds each entry's id, nonces and continuation token sealed with AES-256-GCM under a random key made with the client (`pending_seal.go`); `match` opens each entry under the client's lock and drops one that does not open. `redact.go` gives every type holding a token or key `Format`/`String`/`GoString`; JSON is not redacted on purpose. `HardenProcess`/`LockMemory` (`hardening*.go`) are opt-in. `token_cache_test.go` holds it.
+
 ## Signals
 
 Omitted or `true` keeps CAEP and RISC on, and the resolved configuration omits `signals`. `false` does not start the receiver, does not require transmitter metadata, drops `ssf.read` and `ssf.manage`, and is kept on the resolved configuration. Anything else returns `signals must be true or false`.

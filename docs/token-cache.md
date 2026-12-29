@@ -1,0 +1,48 @@
+<!--
+SPDX-FileCopyrightText: 2026 Iya CyberSecurity Solutions, LLC
+SPDX-License-Identifier: MIT
+-->
+
+# State the library keeps, and how it is protected
+
+This library does **not** cache grants. `FinishRedirect`, `FinishPush`, `Rotate` and `EnsureFresh` return a `Grant` (access token, manage and continuation tokens) to the application, which keeps it where it keeps its own sessions. What the library holds itself is small, and everything below is on with no configuration and needs nothing external, unless the table says it is opt-in.
+
+| State | Holds a credential | What protects it |
+|---|---|---|
+| The pending grants (a browser interaction that has not finished) | the continuation access token, the client and server interaction nonces | sealed in memory, keyed by HMAC (below); dropped after `transactionTtlSec` or when finished |
+| The finishes already used | no (the interaction hash) | bounded at 1000, at the insert |
+| A rotation in progress (one per manage URI) | the rotated `Grant`, while callers of that rotation wait | released with the last waiter |
+| The Shared Signals receiver's tracked sessions | no (the application's session ids, subject, address, provider session) | in memory, bounded, expired at the read |
+
+## Defaults
+
+| Feature | Default | How to change it |
+|---|---|---|
+| Pending grants sealed in memory | **On**: AES-256-GCM (`crypto/aes`, `crypto/cipher`) under a random 32-byte key made with the client, held only in its memory, fresh nonce per entry; additional data `iya-token-cache/v1`, the namespace `gnap-pending` and the slot, length-prefixed | — |
+| Pending table keyed by HMAC | **On**: `HMAC-SHA-256` of the pending id under a second random key | — |
+| Lifetimes of pending grants | **On**, `transactionTtlSec` (unchanged), checked at the finish and swept at the insert | `transactionTtlSec` |
+| One rotation per grant at a time | **On** (unchanged): concurrent `Rotate`/`EnsureFresh` of one grant rotate once and share the result | — |
+| Redaction in `fmt` output | **On** | — |
+| Wiping of sealed and plaintext buffers | **On**, best effort (see *Wiping*) | — |
+| Process hardening | **Off** | call `gnap.HardenProcess()` / `gnap.LockMemory(buf)` |
+| Key proof | unchanged (`keyProof`: `httpsig`, `jwsd` or `mtls`); GNAP tokens are bound to the client key by the protocol, and DPoP does not apply | `keyProof` |
+
+An entry of the pending table that does not open (altered, or moved to another slot) is dropped, and that finish is refused as one this client did not start.
+
+## What does not apply, and why
+
+* **Key providers for a shared store, and compare-and-set.** The library has no store an application plugs in: the pending table lives only for an interaction in one process (the browser returns to the process that started it, or the application routes it there), and grants are the application's. An application that keeps grants in a shared store owns their encryption; `Grant` serialises with `encoding/json`.
+* **Removal of cached tokens on Shared Signals events.** There are none to remove. The receiver already ends the application's sessions a CAEP or RISC event names (`onEndSessions`), and the application drops their grants there.
+* **Idle and absolute lifetimes of a session.** The library holds no session; a grant's own `ExpiresAt` and `EnsureFresh` are unchanged.
+
+## Redaction
+
+`Grant`, `Continuation`, `Pending`, `Client`, `Config`, `ClientKey`, `KeyPair` and the signing key implement `fmt.Formatter`, `String` and `GoString`: `%v`, `%+v`, `%#v`, `%s` and `%q` print `[redacted]` in place of every access, manage and continuation token, the pending id and nonces, and print no private key. JSON is deliberately not redacted, so an application that stores a `Grant` with `encoding/json` keeps working. No log line or error message of the library carries a token, nonce or key.
+
+## Wiping
+
+Go cannot guarantee that no copy of a value remains: strings are immutable and the runtime may move memory. As a best effort the library overwrites the plaintext of a pending grant's secrets after sealing and after opening, and a sealed entry when it is dropped.
+
+## Process hardening (opt-in)
+
+`gnap.HardenProcess()` sets `RLIMIT_CORE` to 0 and, on Linux, `prctl(PR_SET_DUMPABLE, 0)`. `gnap.LockMemory(buf)` calls `mlock`. The library never calls either: both change the whole host process.

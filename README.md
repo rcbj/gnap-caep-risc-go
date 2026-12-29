@@ -46,6 +46,10 @@ done, err := gnapClient.FinishRedirect(query, []string{started.Pending.ID})
 
 What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
 
+## State the library keeps
+
+The library caches no grant: it returns each `Grant` to the application. The grants whose browser interaction has not finished (their continuation token and interaction nonces) are held sealed in memory with AES-256-GCM under a random per-client key and keyed by an HMAC of their id, with nothing to configure. `Grant`, `Continuation`, `Pending`, `Client`, `Config` and the keys print tokens and keys as `[redacted]` under every `fmt` verb. `HardenProcess()` and `LockMemory()` are opt-in process hardening. Every default, and what does not apply and why: [docs/token-cache.md](docs/token-cache.md).
+
 ## Goroutine safety
 
 - **Share one `*gnap.Client` across every request goroutine.** `RequestGrant`, `RequestClientGrant`, `FinishRedirect`, `FinishPush`, `AuthorizationHeaders`, `Call`, `Rotate`, `EnsureFresh` and `Revoke` may run at once. A finish is matched, its pending grant taken and its hash recorded in one step under the client's lock, so the same finish delivered twice continues the grant once.

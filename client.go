@@ -72,12 +72,16 @@ type Client struct {
 	subIDs     []string
 	assertions []string
 	jwks       []map[string]any
-	pending    map[string]*Pending
-	order      []string
-	used       map[string]struct{}
-	usedOrder  []string
-	embedded   embeddedPEP
-	revoked    []string
+	// pending is the grants whose interaction has not finished, sealed
+	// (pending_seal.go) and keyed by slot; order is their slots, oldest
+	// first.
+	pending   map[string]sealedPending
+	sealer    *pendingSealer
+	order     []string
+	used      map[string]struct{}
+	usedOrder []string
+	embedded  embeddedPEP
+	revoked   []string
 	// rotations holds one lock per grant being rotated right now, keyed by
 	// its manage URI, so concurrent Rotate or EnsureFresh calls on one
 	// grant rotate it once and share the result.
@@ -108,7 +112,7 @@ func New(cfg *Config) (*Client, error) {
 		Config:     cfg,
 		subIDs:     append([]string{}, cfg.SubIDFormats...),
 		assertions: append([]string{}, cfg.AssertionFormats...),
-		pending:    map[string]*Pending{},
+		pending:    map[string]sealedPending{},
 		used:       map[string]struct{}{},
 		embedded:   cfg.embedded,
 	}
@@ -558,10 +562,28 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 	}
 	c.mu.Lock()
 	pending.InstanceID = c.instanceID
+	sealer, err := c.sealerLocked()
+	if err != nil {
+		c.mu.Unlock()
+		return nil, failCause("config", "the pending grant table could not be keyed: "+err.Error(), err)
+	}
+	slot := sealer.slot(pending.ID)
+	entry, err := sealer.seal(slot, pending)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, failCause("config", "the pending grant could not be sealed: "+err.Error(), err)
+	}
 	c.sweepLocked(now)
-	c.pending[pending.ID] = pending
-	c.order = append(c.order, pending.ID)
+	if old, exists := c.pending[slot]; exists {
+		old.destroy()
+	} else {
+		c.order = append(c.order, slot)
+	}
+	c.pending[slot] = entry
 	for len(c.pending) > 1000 && len(c.order) > 0 {
+		if old, ok := c.pending[c.order[0]]; ok {
+			old.destroy()
+		}
 		delete(c.pending, c.order[0])
 		c.order = c.order[1:]
 	}
@@ -569,21 +591,48 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 	return pending, nil
 }
 
+// sealerLocked is the pending table's keys, made on first use. c.mu is held.
+func (c *Client) sealerLocked() (*pendingSealer, error) {
+	if c.sealer == nil {
+		sealer, err := newPendingSealer()
+		if err != nil {
+			return nil, err
+		}
+		c.sealer = sealer
+		if c.pending == nil {
+			c.pending = map[string]sealedPending{}
+		}
+		if c.used == nil {
+			c.used = map[string]struct{}{}
+		}
+	}
+	return c.sealer, nil
+}
+
 func (c *Client) sweepLocked(now float64) {
 	cutoff := now - c.Config.TransactionTTLSec*1000
 	var kept []string
-	for _, id := range c.order {
-		pending := c.pending[id]
-		if pending == nil {
+	for _, slot := range c.order {
+		entry, ok := c.pending[slot]
+		if !ok {
 			continue
 		}
-		if pending.CreatedAt < cutoff {
-			delete(c.pending, id)
+		if entry.pending.CreatedAt < cutoff {
+			entry.destroy()
+			delete(c.pending, slot)
 			continue
 		}
-		kept = append(kept, id)
+		kept = append(kept, slot)
 	}
 	c.order = kept
+}
+
+// dropLocked removes one pending grant. c.mu is held.
+func (c *Client) dropLocked(slot string) {
+	if entry, ok := c.pending[slot]; ok {
+		entry.destroy()
+		delete(c.pending, slot)
+	}
 }
 
 func (c *Client) match(digest, interactRef string, allowed []string, useAllow bool) (*Pending, error) {
@@ -593,8 +642,24 @@ func (c *Client) match(digest, interactRef string, allowed []string, useAllow bo
 		return nil, fail("validation", "this interaction finish was already used")
 	}
 	now := float64(time.Now().UnixMilli())
-	for _, pending := range c.pending {
-		if useAllow && !containsString(allowed, pending.ID) {
+	sealer, err := c.sealerLocked()
+	if err != nil {
+		return nil, failCause("config", "the pending grant table could not be keyed: "+err.Error(), err)
+	}
+	var allowedSlots map[string]bool
+	if useAllow {
+		allowedSlots = map[string]bool{}
+		for _, id := range allowed {
+			allowedSlots[sealer.slot(id)] = true
+		}
+	}
+	for slot, entry := range c.pending {
+		if useAllow && !allowedSlots[slot] {
+			continue
+		}
+		pending, err := sealer.open(slot, entry)
+		if err != nil {
+			c.dropLocked(slot)
 			continue
 		}
 		expected := InteractionHash(pending.ClientNonce, pending.ServerNonce, interactRef, pending.GrantEndpoint)
@@ -602,13 +667,13 @@ func (c *Client) match(digest, interactRef string, allowed []string, useAllow bo
 			continue
 		}
 		if now-pending.CreatedAt > c.Config.TransactionTTLSec*1000 {
-			delete(c.pending, pending.ID)
+			c.dropLocked(slot)
 			return nil, &Error{Code: "validation", Msg: "the approval took too long; start again", Context: pending.Context}
 		}
 		// Take the pending grant and record the finish in this same step,
 		// under the lock: a second delivery of this finish, however close
 		// behind, finds it used and never continues the grant again.
-		delete(c.pending, pending.ID)
+		c.dropLocked(slot)
 		c.used[digest] = struct{}{}
 		c.usedOrder = append(c.usedOrder, digest)
 		if len(c.usedOrder) > 1000 {
