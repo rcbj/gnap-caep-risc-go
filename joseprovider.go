@@ -33,9 +33,11 @@ import (
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	_ "github.com/jwx-go/es256k/v4" // registers ES256K and secp256k1 with jwx
@@ -283,6 +285,9 @@ func joseKeyFits(alg string, key jwk.Key, minBits int) bool {
 // payload octets jwx verified (nil on the Ed448 route, where the caller's own
 // split is the payload), and whether the signature verified.
 func joseVerifyToken(token, alg string, key any, minBits int, input, sig []byte) ([]byte, bool) {
+	if !joseStrictSegments(token) {
+		return nil, false
+	}
 	switch pub := key.(type) {
 	case ed448PublicKey:
 		return nil, alg == "EdDSA" && verifyEd448(pub, input, sig)
@@ -302,4 +307,20 @@ func joseVerifyToken(token, alg string, key any, minBits int, input, sig []byte)
 		return nil, false
 	}
 	return payload, true
+}
+
+// joseStrictSegments reports whether every segment of a compact JWS is
+// base64url decoded strictly (no padding, unused trailing bits zero), so a
+// token has one encoding whichever provider verifies it.
+func joseStrictSegments(token string) bool {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return false
+	}
+	for _, part := range parts {
+		if _, err := base64.RawURLEncoding.Strict().DecodeString(part); err != nil {
+			return false
+		}
+	}
+	return true
 }
