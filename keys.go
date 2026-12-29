@@ -232,17 +232,39 @@ func SignRaw(key *ClientKey, data []byte) ([]byte, error) {
 // minRSABits is the smallest RSA modulus a signature is accepted from.
 const minRSABits = 2048
 
-// VerifyRaw checks a JWS signature with a key read by PublicKeyFromJWK: jwx's
-// verifier for a standard key (joseprovider.go), after this library's checks
-// (the key type and curve bound to alg, RSA of 2048 bits or more); the iya
-// verifier for an Ed448 or AKP key.
+// VerifyRaw checks a JWS signature with a key read by PublicKeyFromJWK, by
+// the row of jwsProviders that alg and the key name (joseprovider.go): a
+// standard row by jwx's verifier, after this library's checks (the key type
+// and curve bound to alg, RSA of 2048 bits or more), an AKP ML-DSA key
+// imported by jwx first; an iya row (SLH-DSA, the composites, EdDSA on an
+// Ed448 key) by sigalgs.go directly. An algorithm that is not in the table
+// is refused.
 func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool {
 	fits := false
+	verifyWith := public
 	switch pub := public.(type) {
 	case ed448PublicKey:
-		return alg == "EdDSA" && verifyEd448(pub, data, signature)
-	case joseIyaVerifier:
-		return pub.VerifyJOSE(alg, data, signature)
+		if alg != "EdDSA" || jwsProviderOf(alg, "Ed448") != joseIya {
+			return false
+		}
+		return verifyEd448(pub, data, signature)
+	case *akpPublicKey:
+		switch jwsProviderOf(alg, "") {
+		case joseIya:
+			return pub.VerifyJOSE(alg, data, signature)
+		case joseStandard:
+			if pub.Alg != alg {
+				return false
+			}
+			imported, err := joseStandardKey(map[string]any{
+				"kty": "AKP", "alg": pub.Alg, "pub": B64URL(pub.Pub),
+			}, minRSABits)
+			if err != nil {
+				return false
+			}
+			fits = joseKeyFits(alg, imported, minRSABits)
+			verifyWith = imported
+		}
 	case ed25519.PublicKey:
 		fits = alg == "EdDSA" || alg == "Ed25519"
 	case *ecdsa.PublicKey:
@@ -260,7 +282,7 @@ func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool
 		return false
 	}
 	verifier, err := jws.VerifierFor(algorithm)
-	return err == nil && verifier.Verify(public, data, signature) == nil
+	return err == nil && verifier.Verify(verifyWith, data, signature) == nil
 }
 
 func certBlocks(text string) []string {
