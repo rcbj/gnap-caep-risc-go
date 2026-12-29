@@ -131,8 +131,10 @@ func VerifyCompactJWS(token string, keys []map[string]any) (*JWS, error) {
 			continue
 		}
 		// A standard row is verified by jwx (joseprovider.go), which parses the
-		// token again and checks its protected header; an iya one through the
-		// verifier registered with jwx, or (EdDSA on Ed448) sigalgs.go.
+		// token again and checks its protected header, with the key jwx
+		// imports from the JWK; an iya row (ES256K, SLH-DSA, the composites,
+		// EdDSA on Ed448) by joseVerifyIya, which checks the header itself and
+		// runs sigalgs.go, with the key PublicKeyFromJWK read.
 		key := any(public)
 		if jwsProviderOf(alg, str(raw["crv"])) == joseStandard {
 			if key, err = joseStandardKey(raw, minRSABits); err != nil {

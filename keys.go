@@ -24,7 +24,6 @@ import (
 var proofs = []string{"mtls", "httpsig", "jwsd"}
 
 var certRE = regexp.MustCompile(`-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----`)
-var b64URLRE = regexp.MustCompile(`^[A-Za-z0-9_-]*$`)
 
 // ClientKey is the one key this process proves. The private half is not sent.
 // Private is the key object: *rsa.PrivateKey, *ecdsa.PrivateKey,
@@ -105,10 +104,7 @@ func curveName(curve elliptic.Curve) (string, error) {
 }
 
 func b64urlStrict(value, what string) ([]byte, error) {
-	if !b64URLRE.MatchString(value) {
-		return nil, fail("signature", "the JWS "+what+" is not base64url")
-	}
-	raw, err := B64URLDecode(value)
+	raw, err := joseDecode(value)
 	if err != nil {
 		return nil, fail("signature", "the JWS "+what+" is not base64url")
 	}
@@ -116,10 +112,10 @@ func b64urlStrict(value, what string) ([]byte, error) {
 }
 
 // PublicKeyFromJWK reads a public JWK. jwx imports the keys of the standard
-// rows (joseprovider.go): RSA, EC on P-256, P-384, P-521 and secp256k1, OKP
-// Ed25519, returned as the standard library's *rsa.PublicKey,
-// *ecdsa.PublicKey and ed25519.PublicKey; an OKP Ed448 and an AKP key are
-// read here, for the iya verifier. Every member is base64url, decoded
+// rows (joseprovider.go): RSA, EC on P-256, P-384 and P-521, OKP Ed25519,
+// returned as the standard library's *rsa.PublicKey, *ecdsa.PublicKey and
+// ed25519.PublicKey; an EC secp256k1 key (ES256K), an OKP Ed448 key and an
+// AKP key are read here, for the iya verifier, never by jwx. Every member is base64url, decoded
 // strictly, before anything else reads it.
 func PublicKeyFromJWK(member map[string]any) (crypto.PublicKey, error) {
 	kty := str(member["kty"])
@@ -169,6 +165,12 @@ func PublicKeyFromJWK(member map[string]any) (crypto.PublicKey, error) {
 		if !e.IsInt64() || e.Int64() < 2 || n.Sign() <= 0 {
 			return nil, fail("signature", "the key "+kid+" cannot be read: bad RSA numbers")
 		}
+	case kty == "EC" && str(member["crv"]) == "secp256k1":
+		key, err := secp256k1FromXY(decoded["x"], decoded["y"])
+		if err != nil {
+			return nil, cannot(err)
+		}
+		return key, nil
 	case kty == "OKP" && str(member["crv"]) == "Ed448":
 		key, err := ed448FromX(decoded["x"])
 		if err != nil {
@@ -236,8 +238,8 @@ const minRSABits = 2048
 // the row of jwsProviders that alg and the key name (joseprovider.go): a
 // standard row by jwx's verifier, after this library's checks (the key type
 // and curve bound to alg, RSA of 2048 bits or more), an AKP ML-DSA key
-// imported by jwx first; an iya row (SLH-DSA, the composites, EdDSA on an
-// Ed448 key) by sigalgs.go directly. An algorithm that is not in the table
+// imported by jwx first; an iya row (ES256K, SLH-DSA, the composites, EdDSA
+// on an Ed448 key) by sigalgs.go directly. An algorithm that is not in the table
 // is refused.
 func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool {
 	fits := false
@@ -248,6 +250,11 @@ func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool
 			return false
 		}
 		return verifyEd448(pub, data, signature)
+	case *secp256k1PublicKey:
+		if alg != "ES256K" || jwsProviderOf(alg, "secp256k1") != joseIya {
+			return false
+		}
+		return pub.VerifyJOSE(alg, data, signature)
 	case *akpPublicKey:
 		switch jwsProviderOf(alg, "") {
 		case joseIya:
@@ -268,8 +275,9 @@ func VerifyRaw(public crypto.PublicKey, alg string, data, signature []byte) bool
 	case ed25519.PublicKey:
 		fits = alg == "EdDSA" || alg == "Ed25519"
 	case *ecdsa.PublicKey:
-		// The curve by name: P-256, P-384, P-521, or secp256k1 for ES256K.
-		want := map[string]string{"ES256": "P-256", "ES384": "P-384", "ES512": "P-521", "ES256K": "secp256k1"}[alg]
+		// The curve by name: P-256, P-384 or P-521 (ES256K is an iya row,
+		// on a secp256k1PublicKey, above).
+		want := map[string]string{"ES256": "P-256", "ES384": "P-384", "ES512": "P-521"}[alg]
 		fits = want != "" && pub.Curve.Params().Name == want
 	case *rsa.PublicKey:
 		fits = pub.N.BitLen() >= minRSABits && (strings.HasPrefix(alg, "RS") || strings.HasPrefix(alg, "PS"))
