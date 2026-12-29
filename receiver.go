@@ -1022,8 +1022,17 @@ func (r *SignalsReceiver) subjectGone(session TrackedSession) {
 		r.mu.Unlock()
 		return
 	}
-	for _, other := range r.index.snapshot() {
-		if subjectKey(r.subjectOfSession(other)) == key {
+	// Another session still names this subject: look among the sessions
+	// filed under it, not through the whole table.
+	var others []string
+	if subject["format"] == "iss_sub" {
+		others = r.index.byPerson(subject["sub"])
+	} else {
+		others = r.index.byEmail(subject["email"])
+	}
+	for _, localID := range others {
+		other, ok := r.index.get(localID)
+		if ok && subjectKey(r.subjectOfSession(other)) == key {
 			r.mu.Unlock()
 			return
 		}

@@ -103,7 +103,7 @@ func TestPendingTableUnderConcurrentUse(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-gate
-			pending := &Pending{ID: ids[i], ClientNonce: ids[i], ServerNonce: "s", GrantEndpoint: "https://as/gnap", CreatedAt: float64(time.Now().UnixMilli()), Continuation: &Continuation{URI: "https://as/c", AccessToken: "t-" + ids[i]}}
+			pending := &Pending{ID: "id-" + ids[i], ClientNonce: ids[i], ServerNonce: "s", GrantEndpoint: "https://as/gnap", CreatedAt: float64(time.Now().UnixMilli()), Continuation: &Continuation{URI: "https://as/c", AccessToken: "t-" + ids[i]}}
 			client.mu.Lock()
 			slot := client.sealer.slot(pending.ID)
 			entry, _ := client.sealer.seal(slot, pending)
@@ -114,25 +114,37 @@ func TestPendingTableUnderConcurrentUse(t *testing.T) {
 	}
 	close(gate)
 	wg.Wait()
+	// Each finish is delivered three times at once: twice naming its
+	// pending id, and once (as a push finish does) naming none, which opens
+	// candidates outside the table's lock. Exactly one of the three takes it.
 	var wrong int64
+	taken := make([]int64, n)
 	var takes sync.WaitGroup
 	start := make(chan struct{})
 	for i := 0; i < n; i++ {
-		for twice := 0; twice < 2; twice++ {
+		for delivery := 0; delivery < 3; delivery++ {
 			takes.Add(1)
-			go func(i int) {
+			go func(i, delivery int) {
 				defer takes.Done()
 				<-start
 				digest := InteractionHash(ids[i], "s", "ref", "https://as/gnap")
-				got, err := client.match(digest, "ref", []string{ids[i]}, true)
-				if err == nil && (got.Continuation.AccessToken != "t-"+ids[i]) {
-					atomic.AddInt64(&wrong, 1)
+				got, err := client.match(digest, "ref", []string{"id-" + ids[i]}, delivery < 2)
+				if err == nil {
+					atomic.AddInt64(&taken[i], 1)
+					if got.Continuation.AccessToken != "t-"+ids[i] {
+						atomic.AddInt64(&wrong, 1)
+					}
 				}
-			}(i)
+			}(i, delivery)
 		}
 	}
 	close(start)
 	takes.Wait()
+	for i, count := range taken {
+		if count != 1 {
+			t.Fatalf("finish %d was taken %d times", i, count)
+		}
+	}
 	client.mu.Lock()
 	left := len(client.pending)
 	used := len(client.used)
@@ -259,5 +271,90 @@ func TestPendingIDIsNotTheNonce(t *testing.T) {
 	done, err := client.FinishRedirect(map[string]string{"hash": digest, "interact_ref": "ref-1"}, []string{given.ID})
 	if err != nil || done.Grant.AccessToken != "access-1" {
 		t.Fatalf("the finish did not take the new id: %v", err)
+	}
+}
+
+// A pending grant's context is sealed with its secrets and comes back as a
+// value of its own type.
+func TestPendingContextIsSealed(t *testing.T) {
+	type appState struct {
+		ReturnTo string
+		Basket   int
+	}
+	sealer, _ := newPendingSealer()
+	pending := &Pending{ID: "id-c", ClientNonce: "cn", ServerNonce: "sn", Context: appState{ReturnTo: "https://app/secret-path", Basket: 7}}
+	slot := sealer.slot(pending.ID)
+	entry, err := sealer.seal(slot, pending)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.pending.Context != nil || bytes.Contains(entry.box, []byte("secret-path")) {
+		t.Fatal("the context is held in the clear")
+	}
+	got, err := sealer.open(slot, entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if state, ok := got.Context.(appState); !ok || state.ReturnTo != "https://app/secret-path" || state.Basket != 7 {
+		t.Fatalf("the context came back as %#v", got.Context)
+	}
+	if _, err := sealer.seal(slot, &Pending{ID: "x", Context: make(chan int)}); err == nil {
+		t.Fatal("a context that cannot be encoded was accepted")
+	}
+}
+
+// The receiver's table of local sessions is sealed and keyed by HMAC: no
+// local id, subject, email or IdP session is a key or appears in a box,
+// and the lookups still find, replace and forget sessions.
+func TestSessionIndexIsSealedAndHashed(t *testing.T) {
+	index := newMemoryIndex()
+	index.add(TrackedSession{LocalID: "local-alice", Person: "sub-alice", Email: "Alice@Example.com", IDPSession: "sid-alice"})
+	index.add(TrackedSession{LocalID: "local-bob", Person: "sub-bob", Email: "bob@example.com", IDPSession: "sid-bob"})
+	secrets := []string{"local-alice", "sub-alice", "alice@example.com", "Alice@Example.com", "sid-alice"}
+	for slot, entry := range index.sessions {
+		for _, secret := range secrets {
+			if strings.Contains(slot, secret) || bytes.Contains(entry.box, []byte(secret)) {
+				t.Fatalf("%q is held in the clear", secret)
+			}
+		}
+	}
+	for key := range index.lookups {
+		for _, secret := range secrets {
+			if strings.Contains(key, secret) {
+				t.Fatalf("%q is a lookup key", secret)
+			}
+		}
+	}
+	for _, verb := range []string{"%v", "%+v", "%#v", "%s"} {
+		if printed := fmt.Sprintf(verb, index); strings.Contains(printed, "alice") {
+			t.Fatalf("%s printed the table", verb)
+		}
+	}
+	if got := index.byPerson("sub-alice"); len(got) != 1 || got[0] != "local-alice" {
+		t.Fatalf("by person: %v", got)
+	}
+	if got := index.byEmail(" ALICE@example.com"); len(got) != 1 || got[0] != "local-alice" {
+		t.Fatalf("by email: %v", got)
+	}
+	if got := index.byIDP("sid-bob"); len(got) != 1 || got[0] != "local-bob" {
+		t.Fatalf("by IdP session: %v", got)
+	}
+	// Re-adding a local id under another person files it under that person
+	// only.
+	index.add(TrackedSession{LocalID: "local-alice", Person: "sub-carol"})
+	if len(index.byPerson("sub-alice")) != 0 || len(index.byIDP("sid-alice")) != 0 || len(index.byPerson("sub-carol")) != 1 {
+		t.Fatal("a replaced session is still filed under its old subject")
+	}
+	index.remove("local-bob")
+	if _, ok := index.get("local-bob"); ok || len(index.byEmail("bob@example.com")) != 0 || len(index.snapshot()) != 1 {
+		t.Fatal("a removed session is still found")
+	}
+	past := float64(time.Now().Add(-time.Minute).UnixMilli())
+	index.add(TrackedSession{LocalID: "local-dave", Person: "sub-dave", ExpiresAt: &past})
+	if len(index.byPerson("sub-dave")) != 0 {
+		t.Fatal("an expired session was found")
+	}
+	if _, ok := index.get("local-dave"); ok {
+		t.Fatal("an expired session was kept after a lookup")
 	}
 }

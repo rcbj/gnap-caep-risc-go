@@ -4,6 +4,8 @@
 package gnap
 
 import (
+	"encoding/json"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -28,46 +30,149 @@ func TrackedFromPerson(localID string, person *Person, expiresAt *float64) Track
 	return session
 }
 
+// sessionNamespace keys the receiver's table of local sessions. Like the
+// pending grants, it is held sealed: each session is AES-256-GCM under a
+// random key made with the receiver, and every key of the table and of its
+// lookups (by local id, subject, email and IdP session) is an HMAC-SHA-256
+// under a second random key, never the identifier itself.
+const sessionNamespace = "gnap-session"
+
+type indexEntry struct {
+	box       []byte
+	expiresAt *float64
+	// The lookup keys this session is filed under, so removing it needs
+	// no decryption.
+	person, email, idp string
+}
+
 type memoryIndex struct {
-	sessions map[string]TrackedSession
+	sealer   *pendingSealer
+	sessions map[string]*indexEntry
+	lookups  map[string]map[string]struct{}
 	order    []string
 	max      int
 }
 
 func newMemoryIndex() *memoryIndex {
-	return &memoryIndex{sessions: map[string]TrackedSession{}, max: 100000}
+	sealer, err := newPendingSealer()
+	if err != nil {
+		// crypto/rand does not fail on the platforms Go supports; a
+		// receiver with no keys cannot hold anything, so this is fatal.
+		panic("gnap: the session table could not be keyed: " + err.Error())
+	}
+	return &memoryIndex{sealer: sealer, sessions: map[string]*indexEntry{}, lookups: map[string]map[string]struct{}{}, max: 100000}
+}
+
+func (m *memoryIndex) String() string { return "gnap.memoryIndex{[redacted]}" }
+
+func (m *memoryIndex) GoString() string { return m.String() }
+
+func (m *memoryIndex) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(m.String())) }
+
+func (m *memoryIndex) slot(localID string) string {
+	return m.sealer.slotIn(sessionNamespace, "l\x00"+localID)
+}
+
+func (m *memoryIndex) lookupKey(kind, value string) string {
+	if value == "" {
+		return ""
+	}
+	return m.sealer.slotIn(sessionNamespace, kind+"\x00"+value)
+}
+
+func normalEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
+func (m *memoryIndex) file(key, slot string) {
+	if key == "" {
+		return
+	}
+	set := m.lookups[key]
+	if set == nil {
+		set = map[string]struct{}{}
+		m.lookups[key] = set
+	}
+	set[slot] = struct{}{}
+}
+
+func (m *memoryIndex) unfile(key, slot string) {
+	if set := m.lookups[key]; set != nil {
+		delete(set, slot)
+		if len(set) == 0 {
+			delete(m.lookups, key)
+		}
+	}
 }
 
 func (m *memoryIndex) add(session TrackedSession) {
-	if _, exists := m.sessions[session.LocalID]; !exists && len(m.sessions) >= m.max {
+	slot := m.slot(session.LocalID)
+	if _, exists := m.sessions[slot]; !exists && len(m.sessions) >= m.max {
 		now := float64(time.Now().UnixMilli())
 		for key, value := range m.sessions {
-			if value.ExpiresAt != nil && *value.ExpiresAt <= now {
-				m.remove(key)
+			if value.expiresAt != nil && *value.expiresAt <= now {
+				m.removeSlot(key)
 			}
 		}
 		for len(m.sessions) >= m.max && len(m.order) > 0 {
-			m.remove(m.order[0])
+			m.removeSlot(m.order[0])
 		}
 	}
-	if session.Email != "" {
-		session.Email = strings.ToLower(session.Email)
+	session.Email = normalEmail(session.Email)
+	plain, err := json.Marshal(session)
+	if err != nil {
+		return
 	}
-	if _, exists := m.sessions[session.LocalID]; !exists {
-		m.order = append(m.order, session.LocalID)
+	box, err := m.sealer.sealIn(sessionNamespace, slot, plain)
+	wipe(plain)
+	if err != nil {
+		return
 	}
-	m.sessions[session.LocalID] = session
+	if old, exists := m.sessions[slot]; exists {
+		m.unfile(old.person, slot)
+		m.unfile(old.email, slot)
+		m.unfile(old.idp, slot)
+	} else {
+		m.order = append(m.order, slot)
+	}
+	entry := &indexEntry{
+		box:       box,
+		expiresAt: session.ExpiresAt,
+		person:    m.lookupKey("p", session.Person),
+		email:     m.lookupKey("e", session.Email),
+		idp:       m.lookupKey("i", session.IDPSession),
+	}
+	m.sessions[slot] = entry
+	m.file(entry.person, slot)
+	m.file(entry.email, slot)
+	m.file(entry.idp, slot)
+}
+
+func (m *memoryIndex) open(slot string) (TrackedSession, bool) {
+	entry, ok := m.sessions[slot]
+	if !ok {
+		return TrackedSession{}, false
+	}
+	plain, err := m.sealer.openIn(sessionNamespace, slot, entry.box)
+	if err != nil {
+		return TrackedSession{}, false
+	}
+	defer wipe(plain)
+	var session TrackedSession
+	if json.Unmarshal(plain, &session) != nil {
+		return TrackedSession{}, false
+	}
+	return session, true
 }
 
 func (m *memoryIndex) get(localID string) (TrackedSession, bool) {
-	session, ok := m.sessions[localID]
-	return session, ok
+	return m.open(m.slot(localID))
 }
 
 func (m *memoryIndex) snapshot() []TrackedSession {
 	out := make([]TrackedSession, 0, len(m.order))
-	for _, id := range m.order {
-		if session, ok := m.sessions[id]; ok {
+	for _, slot := range m.order {
+		if session, ok := m.open(slot); ok {
 			out = append(out, session)
 		}
 	}
@@ -75,47 +180,67 @@ func (m *memoryIndex) snapshot() []TrackedSession {
 }
 
 func (m *memoryIndex) remove(localID string) {
-	if _, ok := m.sessions[localID]; !ok {
+	m.removeSlot(m.slot(localID))
+}
+
+func (m *memoryIndex) removeSlot(slot string) {
+	entry, ok := m.sessions[slot]
+	if !ok {
 		return
 	}
-	delete(m.sessions, localID)
+	m.unfile(entry.person, slot)
+	m.unfile(entry.email, slot)
+	m.unfile(entry.idp, slot)
+	delete(m.sessions, slot)
 	next := m.order[:0]
 	for _, id := range m.order {
-		if id != localID {
+		if id != slot {
 			next = append(next, id)
 		}
 	}
 	m.order = next
 }
 
-func (m *memoryIndex) find(match func(TrackedSession) bool) []string {
+// find opens only the sessions filed under a lookup key, in no set order.
+func (m *memoryIndex) find(key string) []TrackedSession {
+	if key == "" {
+		return nil
+	}
 	now := float64(time.Now().UnixMilli())
-	var out []string
-	for _, id := range append([]string{}, m.order...) {
-		value, ok := m.sessions[id]
-		if !ok {
+	var out []TrackedSession
+	slots := make([]string, 0, len(m.lookups[key]))
+	for slot := range m.lookups[key] {
+		slots = append(slots, slot)
+	}
+	for _, slot := range slots {
+		entry := m.sessions[slot]
+		if entry.expiresAt != nil && *entry.expiresAt <= now {
+			m.removeSlot(slot)
 			continue
 		}
-		if value.ExpiresAt != nil && *value.ExpiresAt <= now {
-			m.remove(id)
-			continue
-		}
-		if match(value) {
-			out = append(out, id)
+		if session, ok := m.open(slot); ok {
+			out = append(out, session)
 		}
 	}
 	return out
 }
 
+func localIDs(sessions []TrackedSession) []string {
+	var out []string
+	for _, session := range sessions {
+		out = append(out, session.LocalID)
+	}
+	return out
+}
+
 func (m *memoryIndex) byPerson(person string) []string {
-	return m.find(func(session TrackedSession) bool { return session.Person == person })
+	return localIDs(m.find(m.lookupKey("p", person)))
 }
 
 func (m *memoryIndex) byEmail(email string) []string {
-	wanted := strings.ToLower(email)
-	return m.find(func(session TrackedSession) bool { return session.Email == wanted })
+	return localIDs(m.find(m.lookupKey("e", normalEmail(email))))
 }
 
 func (m *memoryIndex) byIDP(idp string) []string {
-	return m.find(func(session TrackedSession) bool { return session.IDPSession == idp })
+	return localIDs(m.find(m.lookupKey("i", idp)))
 }

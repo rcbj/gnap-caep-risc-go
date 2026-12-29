@@ -652,56 +652,98 @@ func (c *Client) dropLocked(slot string) {
 }
 
 func (c *Client) match(digest, interactRef string, allowed []string, useAllow bool) (*Pending, error) {
+	// The candidates are copied under the lock and opened outside it, so a
+	// finish that names no pending id (and so tries every entry) does not
+	// hold the table while it decrypts. The one that matches is then taken
+	// under the lock, and only if it is still the same entry: of two
+	// deliveries of one finish, exactly one takes it.
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if _, seen := c.used[digest]; seen {
+		c.mu.Unlock()
 		return nil, fail("validation", "this interaction finish was already used")
 	}
-	now := float64(time.Now().UnixMilli())
 	sealer, err := c.sealerLocked()
 	if err != nil {
+		c.mu.Unlock()
 		return nil, failCause("config", "the pending grant table could not be keyed: "+err.Error(), err)
 	}
-	var allowedSlots map[string]bool
+	type candidate struct {
+		slot  string
+		entry sealedPending
+	}
+	var candidates []candidate
 	if useAllow {
-		allowedSlots = map[string]bool{}
 		for _, id := range allowed {
-			allowedSlots[sealer.slot(id)] = true
+			slot := sealer.slot(id)
+			if entry, ok := c.pending[slot]; ok {
+				candidates = append(candidates, candidate{slot, entry})
+			}
+		}
+	} else {
+		candidates = make([]candidate, 0, len(c.pending))
+		for slot, entry := range c.pending {
+			candidates = append(candidates, candidate{slot, entry})
 		}
 	}
-	for slot, entry := range c.pending {
-		if useAllow && !allowedSlots[slot] {
-			continue
-		}
-		pending, err := sealer.open(slot, entry)
+	c.mu.Unlock()
+	now := float64(time.Now().UnixMilli())
+	for _, cand := range candidates {
+		pending, err := sealer.open(cand.slot, cand.entry)
 		if err != nil {
-			c.dropLocked(slot)
+			c.dropIfSame(cand.slot, cand.entry)
 			continue
 		}
 		expected := InteractionHash(pending.ClientNonce, pending.ServerNonce, interactRef, pending.GrantEndpoint)
 		if !HashEqual(digest, expected) {
 			continue
 		}
+		c.mu.Lock()
+		if _, seen := c.used[digest]; seen {
+			c.mu.Unlock()
+			return nil, fail("validation", "this interaction finish was already used")
+		}
+		current, still := c.pending[cand.slot]
+		if !still || !sameEntry(current, cand.entry) {
+			c.mu.Unlock()
+			continue
+		}
 		if now-pending.CreatedAt > c.Config.TransactionTTLSec*1000 {
-			c.dropLocked(slot)
+			c.dropLocked(cand.slot)
+			c.mu.Unlock()
 			return nil, &Error{Code: "validation", Msg: "the approval took too long; start again", Context: pending.Context}
 		}
 		// Take the pending grant and record the finish in this same step,
 		// under the lock: a second delivery of this finish, however close
 		// behind, finds it used and never continues the grant again.
-		c.dropLocked(slot)
+		c.dropLocked(cand.slot)
 		c.used[digest] = struct{}{}
 		c.usedOrder = append(c.usedOrder, digest)
 		if len(c.usedOrder) > 1000 {
 			delete(c.used, c.usedOrder[0])
 			c.usedOrder = c.usedOrder[1:]
 		}
+		c.mu.Unlock()
 		return pending, nil
 	}
 	if useAllow {
 		return nil, fail("validation", "this finish is not a sign-in this browser started")
 	}
 	return nil, fail("validation", "the interaction hash matches no grant in progress")
+}
+
+// sameEntry says whether two table entries are the one sealed value.
+func sameEntry(a, b sealedPending) bool {
+	return len(a.box) > 0 && len(a.box) == len(b.box) && &a.box[0] == &b.box[0]
+}
+
+// dropIfSame removes an entry that did not open, unless it was replaced
+// meanwhile.
+func (c *Client) dropIfSame(slot string, entry sealedPending) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.pending[slot]; ok && sameEntry(current, entry) {
+		c.dropLocked(slot)
+	}
 }
 
 // finish continues a pending grant that match has already taken.

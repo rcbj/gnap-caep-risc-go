@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 )
 
 // The library keeps one kind of state that holds a credential: the grants
@@ -68,14 +69,24 @@ func (s *pendingSealer) Format(f fmt.State, _ rune) { _, _ = f.Write([]byte(s.St
 
 // slot is the table key for a pending identifier.
 func (s *pendingSealer) slot(id string) string {
+	return s.slotIn(pendingNamespace, id)
+}
+
+// slotIn is the key in a namespace's table for an identifier: an HMAC of
+// it, never the identifier.
+func (s *pendingSealer) slotIn(namespace, id string) string {
 	mac := hmac.New(sha256.New, s.index)
-	mac.Write([]byte(pendingNamespace + "\x00" + id))
-	return pendingNamespace + "/" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	mac.Write([]byte(namespace + "\x00" + id))
+	return namespace + "/" + base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
 }
 
 func pendingAAD(slot string) []byte {
+	return aadIn(pendingNamespace, slot)
+}
+
+func aadIn(namespace, slot string) []byte {
 	var out []byte
-	for _, part := range []string{cacheAADLabel, pendingNamespace, slot} {
+	for _, part := range []string{cacheAADLabel, namespace, slot} {
 		out = binary.BigEndian.AppendUint32(out, uint32(len(part)))
 		out = append(out, part...)
 	}
@@ -88,18 +99,34 @@ type pendingSecrets struct {
 	ClientNonce string `json:"cn"`
 	ServerNonce string `json:"sn"`
 	ContToken   string `json:"ct"`
+	// Context is the application's own value, kept with the grant: it is
+	// sealed with the rest, and given back as a value of its own type.
+	Context json.RawMessage `json:"cx,omitempty"`
 }
 
 // sealedPending is one entry: the Pending without its secrets, and them.
 type sealedPending struct {
 	pending *Pending
 	box     []byte
+	// contextType is the Go type of Pending.Context, which is not secret,
+	// so that open gives back a value of the same type.
+	contextType reflect.Type
 }
 
 func (s *pendingSealer) seal(slot string, pending *Pending) (sealedPending, error) {
 	secrets := pendingSecrets{ID: pending.ID, ClientNonce: pending.ClientNonce, ServerNonce: pending.ServerNonce}
 	if pending.Continuation != nil {
 		secrets.ContToken = pending.Continuation.AccessToken
+	}
+	var contextType reflect.Type
+	if pending.Context != nil {
+		encoded, err := json.Marshal(pending.Context)
+		if err != nil {
+			return sealedPending{}, errors.New("a pending grant's context must encode as JSON: " + err.Error())
+		}
+		defer wipe(encoded)
+		secrets.Context = encoded
+		contextType = reflect.TypeOf(pending.Context)
 	}
 	plain, err := json.Marshal(secrets)
 	if err != nil {
@@ -113,12 +140,13 @@ func (s *pendingSealer) seal(slot string, pending *Pending) (sealedPending, erro
 	box := append(nonce, s.aead.Seal(nil, nonce, plain, pendingAAD(slot))...)
 	stripped := *pending
 	stripped.ID, stripped.ClientNonce, stripped.ServerNonce = "", "", ""
+	stripped.Context = nil
 	if pending.Continuation != nil {
 		cont := *pending.Continuation
 		cont.AccessToken = ""
 		stripped.Continuation = &cont
 	}
-	return sealedPending{pending: &stripped, box: box}, nil
+	return sealedPending{pending: &stripped, box: box, contextType: contextType}, nil
 }
 
 var errPendingSeal = errors.New("a pending grant did not open")
@@ -140,12 +168,44 @@ func (s *pendingSealer) open(slot string, entry sealedPending) (*Pending, error)
 	}
 	whole := *entry.pending
 	whole.ID, whole.ClientNonce, whole.ServerNonce = secrets.ID, secrets.ClientNonce, secrets.ServerNonce
+	if entry.contextType != nil && len(secrets.Context) > 0 {
+		target := reflect.New(entry.contextType)
+		err := json.Unmarshal(secrets.Context, target.Interface())
+		wipe(secrets.Context)
+		if err != nil {
+			return nil, errPendingSeal
+		}
+		whole.Context = target.Elem().Interface()
+	}
 	if entry.pending.Continuation != nil {
 		cont := *entry.pending.Continuation
 		cont.AccessToken = secrets.ContToken
 		whole.Continuation = &cont
 	}
 	return &whole, nil
+}
+
+// sealIn is the nonce (fresh per call) and the ciphertext of plain, bound
+// to its namespace and slot.
+func (s *pendingSealer) sealIn(namespace, slot string, plain []byte) ([]byte, error) {
+	nonce := make([]byte, s.aead.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	return append(nonce, s.aead.Seal(nil, nonce, plain, aadIn(namespace, slot))...), nil
+}
+
+// openIn gives back what sealIn sealed for that namespace and slot.
+func (s *pendingSealer) openIn(namespace, slot string, box []byte) ([]byte, error) {
+	size := s.aead.NonceSize()
+	if len(box) < size {
+		return nil, errPendingSeal
+	}
+	plain, err := s.aead.Open(nil, box[:size], box[size:], aadIn(namespace, slot))
+	if err != nil {
+		return nil, errPendingSeal
+	}
+	return plain, nil
 }
 
 // wipe overwrites b. Go copies strings and may move memory, so this is a
@@ -156,4 +216,7 @@ func wipe(b []byte) {
 	}
 }
 
-func (e sealedPending) destroy() { wipe(e.box) }
+// destroy lets an entry go. The box is ciphertext under a key held in
+// memory only, and a finish may be opening this same entry outside the
+// table's lock, so it is not overwritten: dropping the reference is all.
+func (e sealedPending) destroy() {}
