@@ -8,44 +8,46 @@ title: Signature and encryption algorithms
 
 ### Verified
 
+**Provider.** `standard` is [`github.com/lestrrat-go/jwx/v4`](https://github.com/lestrrat-go/jwx) v4.9.0 (MIT), which parses the compact JWS, checks its protected header (the alg must be the one asked for, `crit`, `b64`), imports the JWK and verifies; ES256K through its released module [`github.com/jwx-go/es256k/v4`](https://github.com/jwx-go/es256k) v4.0.4 (MIT). `iya` is this library's own code, kept for what no released library supports yet: jwx has no SLH-DSA, its composite ML-DSA module is experimental, and EdDSA on an Ed448 key is not offered (its Ed448 module registers only the RFC 9864 name `Ed448`). The iya algorithms are registered with jwx (`jws.RegisterVerifier`, `jws.RegisterSigner`) once per process, so jwx still parses and checks the token; EdDSA on Ed448 is dispatched before jwx is called. `jwsProviders` in `joseprovider.go` is the one table that chooses, and `TestJOSEIyaRowsAndWhatTheyWaitFor` lists every `iya` row with the release it waits for. The checks above both providers (the list below, the key chosen by `kid` from the published keys, the key type and curve bound to the algorithm, RSA of 2048 bits or more, `crit` refused) are the library's and the same for both. Every base64url segment and JWK member is decoded strictly.
+
 `VerifyCompactJWS` (`jws.go`, with `sigalgs.go` and `VerifyRaw` in `keys.go`) verifies every signature iya-sts can put on what this library receives: the Security Event Tokens of the Shared Signals stream (`SignalsReceiver`) and the `id_token` assertion in a GNAP subject. It accepts exactly the algorithms in `jwsAlgs`:
 
-| Algorithm | Kind | Verified on | Notes |
-|---|---|---|---|
-| `RS256` | RSA PKCS#1 v1.5, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more |
-| `RS384` | RSA PKCS#1 v1.5, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more |
-| `RS512` | RSA PKCS#1 v1.5, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more |
-| `PS256` | RSA-PSS, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
-| `PS384` | RSA-PSS, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
-| `PS512` | RSA-PSS, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length |
-| `ES256` | ECDSA P-256, SHA-256 | SETs, ID token assertion | `EC` key, `crv` `P-256`; signature `r \|\| s` |
-| `ES384` | ECDSA P-384, SHA-384 | SETs, ID token assertion | `EC` key, `crv` `P-384`; signature `r \|\| s` |
-| `ES512` | ECDSA P-521, SHA-512 | SETs, ID token assertion | `EC` key, `crv` `P-521`; signature `r \|\| s` |
-| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID token assertion | `EC` key, `crv` `secp256k1`; signature `r \|\| s` |
-| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | SETs, ID token assertion | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` |
-| `Ed25519` | EdDSA Ed25519 (RFC 9864) | SETs, ID token assertion | `OKP` key with `crv` `Ed25519` only |
-| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 |
-| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 |
-| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 |
-| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name |
-| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name |
-| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name |
-| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
-| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -07 name |
-| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
-| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 and -07 name |
-| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
-| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) |
+| Algorithm | Kind | Verified on | Notes | Provider |
+|---|---|---|---|---|
+| `RS256` | RSA PKCS#1 v1.5, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more | standard (jwx) |
+| `RS384` | RSA PKCS#1 v1.5, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more | standard (jwx) |
+| `RS512` | RSA PKCS#1 v1.5, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more | standard (jwx) |
+| `PS256` | RSA-PSS, SHA-256 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length | standard (jwx) |
+| `PS384` | RSA-PSS, SHA-384 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length | standard (jwx) |
+| `PS512` | RSA-PSS, SHA-512 | SETs, ID token assertion | RSA key of 2048 bits or more; salt = hash length | standard (jwx) |
+| `ES256` | ECDSA P-256, SHA-256 | SETs, ID token assertion | `EC` key, `crv` `P-256`; signature `r \|\| s` | standard (jwx) |
+| `ES384` | ECDSA P-384, SHA-384 | SETs, ID token assertion | `EC` key, `crv` `P-384`; signature `r \|\| s` | standard (jwx) |
+| `ES512` | ECDSA P-521, SHA-512 | SETs, ID token assertion | `EC` key, `crv` `P-521`; signature `r \|\| s` | standard (jwx) |
+| `ES256K` | ECDSA secp256k1, SHA-256 (RFC 8812) | SETs, ID token assertion | `EC` key, `crv` `secp256k1`; signature `r \|\| s` | standard (jwx, es256k) |
+| `EdDSA` | EdDSA (RFC 8037), Ed25519 and Ed448 | SETs, ID token assertion | `OKP` key; the key's `crv` decides, `Ed25519` or `Ed448` | standard (jwx) on Ed25519; iya on Ed448 |
+| `Ed25519` | EdDSA Ed25519 (RFC 9864) | SETs, ID token assertion | `OKP` key with `crv` `Ed25519` only | standard (jwx) |
+| `ML-DSA-44` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key (RFC 9964) whose `alg` is `ML-DSA-44`; registered in RFC 9964 | standard (jwx) |
+| `ML-DSA-65` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-65`; registered in RFC 9964 | standard (jwx) |
+| `ML-DSA-87` | ML-DSA (FIPS 204), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `ML-DSA-87`; registered in RFC 9964 | standard (jwx) |
+| `SLH-DSA-SHA2-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHA2-128s`; JOSE post-quantum draft name | iya |
+| `SLH-DSA-SHAKE-128s` | SLH-DSA (FIPS 205), pure, empty context | SETs, ID token assertion | `AKP` key whose `alg` is `SLH-DSA-SHAKE-128s`; JOSE post-quantum draft name | iya |
+| `ML-DSA-44-ES256` | Composite ML-DSA-44 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; draft-ietf-jose-pq-composite-sigs -03 and -07 name | iya |
+| `ML-DSA-65-ES256` | Composite ML-DSA-65 + ECDSA P-256 | SETs, ID token assertion | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-65-ES384` | Composite ML-DSA-65 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -07 name | iya |
+| `ML-DSA-87-ES384` | Composite ML-DSA-87 + ECDSA P-384 | SETs, ID token assertion | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-44-Ed25519` | Composite ML-DSA-44 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 and -07 name | iya |
+| `ML-DSA-65-Ed25519` | Composite ML-DSA-65 + Ed25519 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) | iya |
+| `ML-DSA-87-Ed448` | Composite ML-DSA-87 + Ed448 | SETs, ID token assertion | `AKP` key; -03 name (dropped in -07) | iya |
 
 - **Composites** (draft-ietf-jose-pq-composite-sigs): both halves must verify, over `M' = Prefix || Label || 0x00 || PH(M)`. The ECDSA composites read both drafts' encodings: -07's `0x04 || x || y` key and DER signature, and -03's `x || y` key and `r || s` signature. `ML-DSA-65-Ed25519` and `ML-DSA-87-Ed448` are -03 names. Only `ML-DSA-44`, `ML-DSA-65` and `ML-DSA-87` are registered JOSE names (RFC 9964); the SLH-DSA and composite names are draft names.
 - **Keys:** chosen by the header's `kid`; with no `kid`, every published key that fits is tried. A key must fit the algorithm (`jwkFitsAlg`): its `kty`, an `EC` key's `crv`, an `OKP` key's `crv`, an `AKP` key's `alg`, and a key's own `alg` and `use`, when present, must agree. A key that cannot be read is skipped. RSA keys under 2048 bits never verify. The SET receiver fetches the JWKS once more when no key fits or none verifies.
 - **Refused:** `none`, `HS256`/`HS384`/`HS512` and every other name not in the table, and a header with `crit`.
-- **Runtime:** RSA, ECDSA on P-256/384/521, Ed25519 and ML-DSA are Go's standard library (`crypto/mldsa`); Go 1.27 or later (`go.mod`; the test image is `golang:1.27`). Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) v1.6.5 (BSD-3-Clause) and secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) v4.4.1 (ISC); the standard library has neither.
+- **Runtime:** JWS verification and signing go through [`github.com/lestrrat-go/jwx/v4`](https://github.com/lestrrat-go/jwx) v4.9.0 (MIT) for the standard rows, on Go's standard library for RSA, ECDSA on P-256/384/521, Ed25519 and ML-DSA (`crypto/mldsa`), and ES256K through [`github.com/jwx-go/es256k/v4`](https://github.com/jwx-go/es256k) v4.0.4 (MIT); Go 1.27 or later (`go.mod`; the test image is `golang:1.27`). Ed448 and SLH-DSA come from [`github.com/cloudflare/circl`](https://github.com/cloudflare/circl) v1.6.5 (BSD-3-Clause) and secp256k1 from [`github.com/decred/dcrd/dcrec/secp256k1/v4`](https://github.com/decred/dcrd) v4.4.1 (ISC); the standard library has neither.
 - **Interop:** `sig_vectors_test.go` runs every vector in `testdata/sig-interop` (made by iya-sts's own signer) through `VerifyCompactJWS`: every valid one verifies, every invalid one is refused, and `TestEveryListedJWSAlgorithmHasAPassingVector` fails if an algorithm in `jwsAlgs` has no passing vector (EdDSA on both Ed25519 and Ed448).
 
 ### Signed by the library
 
-Read from the code. The library holds one key of its own, the GNAP client instance key (`privateKey`, with `certificate` for `mtls`), and signs every GNAP request with it; built with `-tags iyapep` it also runs the embedded PEP, which holds a second key. Nothing else is signed for the protocol: the library makes no client assertion, request object or DPoP proof for GNAP.
+Read from the code. Every signature value below is made through the JOSE provider (`signingKey.sign`, `joseprovider.go`): jwx's signer for the standard rows, the iya signer registered with jwx for SLH-DSA and the composites, and this library for Ed448. The library holds one key of its own, the GNAP client instance key (`privateKey`, with `certificate` for `mtls`), and signs every GNAP request with it; built with `-tags iyapep` it also runs the embedded PEP, which holds a second key. Nothing else is signed for the protocol: the library makes no client assertion, request object or DPoP proof for GNAP.
 
 | What is signed | Algorithms offered | Default | Key types / sizes | How it is chosen (config option) |
 |---|---|---|---|---|

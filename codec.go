@@ -24,7 +24,9 @@ func B64URLDecode(value string) ([]byte, error) {
 	if pad := len(value) % 4; pad != 0 {
 		value += strings.Repeat("=", 4-pad)
 	}
-	return base64.URLEncoding.DecodeString(value)
+	// Strict: unused trailing bits must be zero, so one value has one
+	// encoding.
+	return base64.URLEncoding.Strict().DecodeString(value)
 }
 
 func SHA256(data []byte) []byte {
