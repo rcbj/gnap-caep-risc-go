@@ -58,7 +58,10 @@ is not encoded. Only the nonces and the continuation access token are sealed.
 
 The receiver's tracked sessions are looked up by address with surrounding
 white space removed and in lower case (`" Alice@Example.com"` and
-`"alice@example.com"` are one address); before, only the case was folded.
+`"alice@example.com"` are one address); before, only the case was folded. `TrackedFromPerson` copies an address only when it was verified (the
+subject's claims carry `email_verified` true, `Person.EmailVerified`); an
+application that builds a `TrackedSession` itself should set `Email` only
+to a verified address.
 
 Only CAEP `session-revoked` is narrowed to the provider session its subject
 names. Every other event ends all of the person's sessions, even when its
@@ -84,5 +87,7 @@ that provider session's sessions.
 An event ends only sessions tracked no later than a minute after the
 earlier of its `iat` and its arrival: a sign-in after the event is not one
 it names. `Track` records `CreatedAt` when it is left 0 (tracking the same
-session again keeps it); a session whose creation time is not known counts
-as created before. A non-finite `ExpiresAt` is held as no expiry.
+`LocalID` again for the same person and address keeps it; anything else
+is a new sign-in); a session whose creation time is not known counts
+as created before. The cut-off is checked again as each session is
+removed, so one tracked again after the check is not ended. A non-finite `ExpiresAt` is held as no expiry.

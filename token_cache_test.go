@@ -466,3 +466,29 @@ func TestTrackedSessionWithANonFiniteExpiryIsHeld(t *testing.T) {
 		t.Fatalf("warned %v", warned)
 	}
 }
+
+// An address is copied to a tracked session only when the subject's
+// claims say it was verified.
+func TestTrackedFromPersonCopiesOnlyAVerifiedEmail(t *testing.T) {
+	person, err := PersonFrom(map[string]any{
+		"sub_ids":    []any{map[string]any{"format": "iss_sub", "iss": "https://as", "sub": "u1"}},
+		"assertions": []any{},
+	}, IDCheck{})
+	if err != nil || person == nil {
+		t.Fatalf("%v %v", person, err)
+	}
+	person.Email = "a@example.com"
+	if got := TrackedFromPerson("l1", person, nil); got.Email != "" {
+		t.Fatalf("an unverified address was copied: %q", got.Email)
+	}
+	person.EmailVerified = true
+	if got := TrackedFromPerson("l1", person, nil); got.Email != "a@example.com" {
+		t.Fatalf("a verified address was not copied: %q", got.Email)
+	}
+	r := &SignalsReceiver{index: newMemoryIndex()}
+	unverified := &Person{Sub: "mallory", Email: "a@example.com"}
+	r.index.add(TrackedFromPerson("m1", unverified, nil))
+	if got := r.sessionsFor(EventAccountDisabled, map[string]string{"email": "a@example.com"}); len(got) != 0 {
+		t.Fatalf("an unverified address was matched: %v", got)
+	}
+}

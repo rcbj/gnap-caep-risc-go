@@ -107,6 +107,11 @@ type txItem struct {
 }
 
 func (s *txState) deliver(eventType string, subID map[string]any, extra map[string]any, key *rsa.PrivateKey) string {
+	return s.deliverAt(time.Now().Unix(), eventType, subID, extra, key)
+}
+
+// deliverAt is deliver with the SET's iat given.
+func (s *txState) deliverAt(iat int64, eventType string, subID map[string]any, extra map[string]any, key *rsa.PrivateKey) string {
 	jti := randomJTI()
 	body := map[string]any{"event_timestamp": 1}
 	for k, v := range extra {
@@ -116,7 +121,7 @@ func (s *txState) deliver(eventType string, subID map[string]any, extra map[stri
 		key = ssfKey
 	}
 	token := signJWS(map[string]any{"alg": "RS256", "kid": "k1", "typ": "secevent+jwt"}, map[string]any{
-		"iss": s.base, "aud": "my-app", "jti": jti, "iat": time.Now().Unix(), "sub_id": subID, "events": map[string]any{eventType: body},
+		"iss": s.base, "aud": "my-app", "jti": jti, "iat": iat, "sub_id": subID, "events": map[string]any{eventType: body},
 	}, key)
 	s.mu.Lock()
 	s.queue = append(s.queue, txItem{jti, token})
@@ -572,5 +577,50 @@ func TestEndSessionsRemovesBeforeTheCallbackAndSurvivesAPanic(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the SET was not acknowledged after the callback threw")
+	}
+}
+
+// A delivered SET ends only the sessions created by its iat and a minute:
+// with iat ten minutes ago, the session tracked before it ends and the one
+// tracked now does not. Tracking the same session again keeps CreatedAt.
+func TestDeliveredEventEndsOnlySessionsCreatedBeforeIt(t *testing.T) {
+	state := startTransmitter(t)
+	var mu sync.Mutex
+	var ended []string
+	receiver, err := NewSignalsReceiver(state.base, func(ids []string, _ *SignalEvent) {
+		mu.Lock()
+		ended = append(ended, ids...)
+		mu.Unlock()
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	earlier := float64(time.Now().Add(-20 * time.Minute).UnixMilli())
+	receiver.Track(TrackedSession{LocalID: "L-old", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.Track(TrackedSession{LocalID: "L-new", Person: "urn:uuid:alice"})
+	receiver.Track(TrackedSession{LocalID: "L-old", Person: "urn:uuid:alice"})
+	if kept, ok := receiver.index.get("L-old"); !ok || kept.CreatedAt != earlier {
+		t.Fatalf("tracking again changed CreatedAt: %v %v", ok, kept.CreatedAt)
+	}
+	state.deliverAt(time.Now().Add(-10*time.Minute).Unix(), EventAccountDisabled,
+		map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(ended, ",") != "L-old" {
+		t.Fatalf("ended %v, want only L-old", ended)
+	}
+	if _, ok := receiver.index.get("L-new"); !ok {
+		t.Fatal("the session created after the event is no longer tracked")
 	}
 }

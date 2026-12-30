@@ -799,14 +799,24 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			// callback that throws is logged, and the SET is still
 			// acknowledged.
 			var gone []TrackedSession
+			var ended []string
 			r.mu.Lock()
 			for _, localID := range sessions {
-				if session, ok := r.index.get(localID); ok {
+				session, ok := r.index.get(localID)
+				if ok && session.CreatedAt > notAfter {
+					// Tracked again since the cut-off was checked: a
+					// sign-in after the event, which it does not end.
+					continue
+				}
+				if ok {
 					gone = append(gone, session)
 				}
 				r.index.remove(localID)
+				ended = append(ended, localID)
 			}
 			r.mu.Unlock()
+			sessions = ended
+			event.Sessions = ended
 			for _, session := range gone {
 				r.subjectGone(session)
 			}

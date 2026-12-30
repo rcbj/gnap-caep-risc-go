@@ -29,7 +29,11 @@ func TrackedFromPerson(localID string, person *Person, expiresAt *float64) Track
 	session := TrackedSession{LocalID: localID, ExpiresAt: expiresAt}
 	if person != nil {
 		session.Person = person.Sub
-		session.Email = person.Email
+		if person.EmailVerified {
+			// An address is matched only when it was verified, so an
+			// unverified one never names another person's sessions.
+			session.Email = person.Email
+		}
 		session.IDPSession = person.Sid
 	}
 	return session
