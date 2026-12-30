@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type quietLog struct{}
@@ -106,6 +107,11 @@ type txItem struct {
 }
 
 func (s *txState) deliver(eventType string, subID map[string]any, extra map[string]any, key *rsa.PrivateKey) string {
+	return s.deliverAt(time.Now().Unix(), eventType, subID, extra, key)
+}
+
+// deliverAt is deliver with the SET's iat given.
+func (s *txState) deliverAt(iat int64, eventType string, subID map[string]any, extra map[string]any, key *rsa.PrivateKey) string {
 	jti := randomJTI()
 	body := map[string]any{"event_timestamp": 1}
 	for k, v := range extra {
@@ -115,7 +121,7 @@ func (s *txState) deliver(eventType string, subID map[string]any, extra map[stri
 		key = ssfKey
 	}
 	token := signJWS(map[string]any{"alg": "RS256", "kid": "k1", "typ": "secevent+jwt"}, map[string]any{
-		"iss": s.base, "aud": "my-app", "jti": jti, "iat": 1, "sub_id": subID, "events": map[string]any{eventType: body},
+		"iss": s.base, "aud": "my-app", "jti": jti, "iat": iat, "sub_id": subID, "events": map[string]any{eventType: body},
 	}, key)
 	s.mu.Lock()
 	s.queue = append(s.queue, txItem{jti, token})
@@ -513,5 +519,155 @@ func TestWithoutOnUnauthorizedA401IsAFailedPoll(t *testing.T) {
 	state.mu.Unlock()
 	if _, err := receiver.PollOnce(); err == nil || !strings.Contains(err.Error(), "401") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// The library's own removals run before the application's callback, which
+// finds the sessions already gone; a callback that throws is logged, the
+// sessions stay removed, and the SET is acknowledged.
+func TestEndSessionsRemovesBeforeTheCallbackAndSurvivesAPanic(t *testing.T) {
+	state := startTransmitter(t)
+	var receiver *SignalsReceiver
+	var stillTracked []bool
+	receiver, err := NewSignalsReceiver(state.base, func(ids []string, _ *SignalEvent) {
+		for _, id := range ids {
+			receiver.mu.Lock()
+			_, held := receiver.index.get(id)
+			receiver.mu.Unlock()
+			stillTracked = append(stillTracked, held)
+		}
+		panic("the application's callback failed")
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	receiver.Track(TrackedSession{LocalID: "L-a1", Person: "urn:uuid:alice", IDPSession: "IDP-A1"})
+	receiver.Track(TrackedSession{LocalID: "L-a2", Person: "urn:uuid:alice", IDPSession: "IDP-A2"})
+	jti := state.deliver(EventAccountDisabled, map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	for i := 0; i < 2; i++ {
+		if _, err := receiver.PollOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(stillTracked) != 2 || stillTracked[0] || stillTracked[1] {
+		t.Fatalf("the callback ran before the removals: %v", stillTracked)
+	}
+	for _, id := range []string{"L-a1", "L-a2"} {
+		receiver.mu.Lock()
+		_, held := receiver.index.get(id)
+		receiver.mu.Unlock()
+		if held {
+			t.Fatalf("%s is still tracked after the callback threw", id)
+		}
+	}
+	state.mu.Lock()
+	acked := append([]string{}, state.acked...)
+	state.mu.Unlock()
+	found := false
+	for _, one := range acked {
+		found = found || one == jti
+	}
+	if !found {
+		t.Fatal("the SET was not acknowledged after the callback threw")
+	}
+}
+
+// A delivered SET ends only the sessions created by its iat and a minute:
+// with iat ten minutes ago, the session tracked before it ends and the one
+// tracked now does not. Tracking the same session again keeps CreatedAt.
+func TestDeliveredEventEndsOnlySessionsCreatedBeforeIt(t *testing.T) {
+	state := startTransmitter(t)
+	var mu sync.Mutex
+	var ended []string
+	receiver, err := NewSignalsReceiver(state.base, func(ids []string, _ *SignalEvent) {
+		mu.Lock()
+		ended = append(ended, ids...)
+		mu.Unlock()
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	earlier := float64(time.Now().Add(-20 * time.Minute).UnixMilli())
+	receiver.Track(TrackedSession{LocalID: "L-old", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.Track(TrackedSession{LocalID: "L-new", Person: "urn:uuid:alice"})
+	receiver.Track(TrackedSession{LocalID: "L-old", Person: "urn:uuid:alice"})
+	if kept, ok := receiver.index.get("L-old"); !ok || kept.CreatedAt != earlier {
+		t.Fatalf("tracking again changed CreatedAt: %v %v", ok, kept.CreatedAt)
+	}
+	state.deliverAt(time.Now().Add(-10*time.Minute).Unix(), EventAccountDisabled,
+		map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(ended, ",") != "L-old" {
+		t.Fatalf("ended %v, want only L-old", ended)
+	}
+	if _, ok := receiver.index.get("L-new"); !ok {
+		t.Fatal("the session created after the event is no longer tracked")
+	}
+}
+
+// Between finding an event's sessions and removing them, a session tracked
+// again after the cut-off is kept, and one untracked is not reported; with
+// nothing ended the callback is not called and the event is not Ended.
+func TestEndSessionsChecksAgainUnderTheLock(t *testing.T) {
+	state := startTransmitter(t)
+	var mu sync.Mutex
+	calls := 0
+	receiver, err := NewSignalsReceiver(state.base, func([]string, *SignalEvent) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	var seen []*SignalEvent
+	receiver.On("*", func(event *SignalEvent) { seen = append(seen, event) })
+	earlier := float64(time.Now().Add(-20 * time.Minute).UnixMilli())
+	receiver.Track(TrackedSession{LocalID: "L-a", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.Track(TrackedSession{LocalID: "L-b", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.beforeEndHook = func() {
+		receiver.Track(TrackedSession{LocalID: "L-a", Person: "urn:uuid:alice", CreatedAt: float64(time.Now().UnixMilli())})
+		receiver.Untrack("L-b")
+	}
+	state.deliverAt(time.Now().Add(-10*time.Minute).Unix(), EventAccountDisabled,
+		map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 || len(seen) != 1 || seen[0].Ended || len(seen[0].Sessions) != 0 {
+		t.Fatalf("calls %d, seen %d, event %+v", calls, len(seen), seen)
+	}
+	if _, ok := receiver.index.get("L-a"); !ok {
+		t.Fatal("the session tracked again after the cut-off was ended")
 	}
 }

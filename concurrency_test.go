@@ -87,11 +87,16 @@ func TestConcurrencyManyUsersGetTheirOwnGrants(t *testing.T) {
 			t.Fatalf("user %d did not start", g)
 		}
 	}
+	digests := make([]string, n)
+	for i, pending := range pendings {
+		held := sealedPendingOf(t, gnap, pending.ID)
+		digests[i] = InteractionHash(held.ClientNonce, held.ServerNonce, "ref-x", held.GrantEndpoint)
+	}
 	finished := make([]*Finished, n)
 	var crossed int64
 	release(2*n, func(g int) {
 		i := g % n
-		digest := InteractionHash(pendings[i].ClientNonce, pendings[i].ServerNonce, "ref-x", pendings[i].GrantEndpoint)
+		digest := digests[i]
 		if g >= n {
 			// Another browser presents i's finish with its own pending id.
 			if _, err := gnap.FinishRedirect(map[string]string{"hash": digest, "interact_ref": "ref-x"}, []string{pendings[(i+1)%n].ID}); err == nil {

@@ -125,14 +125,35 @@ func VerifyCompactJWS(token string, keys []map[string]any) (*JWS, error) {
 		return nil, err
 	}
 	data := parts[0] + "." + parts[1]
-	for _, jwk := range candidates {
-		public, err := PublicKeyFromJWK(jwk)
+	for _, raw := range candidates {
+		public, err := PublicKeyFromJWK(raw)
 		if err != nil {
 			continue
 		}
-		if VerifyRaw(public, alg, []byte(data), signature) {
-			return &JWS{Header: header, Payload: payload}, nil
+		// A standard row is verified by jwx (joseprovider.go), which parses the
+		// token again and checks its protected header, with the key jwx
+		// imports from the JWK; an iya row (ES256K, SLH-DSA, the composites,
+		// EdDSA on Ed448) by joseVerifyIya, which checks the header itself and
+		// runs sigalgs.go, with the key PublicKeyFromJWK read.
+		key := any(public)
+		if jwsProviderOf(alg, str(raw["crv"])) == joseStandard {
+			if key, err = joseStandardKey(raw, minRSABits); err != nil {
+				continue
+			}
 		}
+		verified, ok := joseVerifyToken(token, alg, key, minRSABits, []byte(data), signature)
+		if !ok {
+			continue
+		}
+		if verified != nil {
+			// Only what jwx verified is returned.
+			fromJWX, err := decodeObject(verified, "payload")
+			if err != nil {
+				continue
+			}
+			payload = fromJWX
+		}
+		return &JWS{Header: header, Payload: payload}, nil
 	}
 	return nil, fail("signature", "the token's signature does not verify against the published keys")
 }

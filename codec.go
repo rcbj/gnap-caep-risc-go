@@ -20,11 +20,11 @@ func B64Std(data []byte) string {
 	return base64.StdEncoding.EncodeToString(data)
 }
 
+// B64URLDecode decodes unpadded base64url (RFC 7515 section 2) through the
+// JOSE provider's decoder (joseDecode): only the base64url alphabet, and
+// unused trailing bits must be zero, so one value has one encoding.
 func B64URLDecode(value string) ([]byte, error) {
-	if pad := len(value) % 4; pad != 0 {
-		value += strings.Repeat("=", 4-pad)
-	}
-	return base64.URLEncoding.DecodeString(value)
+	return joseDecode(value)
 }
 
 func SHA256(data []byte) []byte {

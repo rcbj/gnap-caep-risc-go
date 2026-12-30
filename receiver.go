@@ -85,29 +85,33 @@ type SignalsReceiver struct {
 	onUnauth    func(SSFRequest)
 	events      []string
 	endOn       []string
-	description string
-	interval    int
-	maxEvents   int
-	log         Logger
-	onEnd       func([]string, *SignalEvent)
-	index       *memoryIndex
-	config      map[string]any
-	keys        []map[string]any
-	keysAt      float64
-	running     bool
-	ack         []string
-	errs        map[string]map[string]string
-	handlers    map[string][]func(*SignalEvent)
-	mu          sync.Mutex
-	gate        sync.Mutex
-	flight      *pollFlight
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	stopOnce    sync.Once
-	addSubjects bool
-	policy      pepEvents
-	pepStream   string
-	added       map[string]struct{}
+	// beforeEndHook runs between finding an event's sessions and removing
+	// them. Only tests set it, and only before calling PollOnce, so it is
+	// read without the lock.
+	beforeEndHook func()
+	description   string
+	interval      int
+	maxEvents     int
+	log           Logger
+	onEnd         func([]string, *SignalEvent)
+	index         *memoryIndex
+	config        map[string]any
+	keys          []map[string]any
+	keysAt        float64
+	running       bool
+	ack           []string
+	errs          map[string]map[string]string
+	handlers      map[string][]func(*SignalEvent)
+	mu            sync.Mutex
+	gate          sync.Mutex
+	flight        *pollFlight
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	stopOnce      sync.Once
+	addSubjects   bool
+	policy        pepEvents
+	pepStream     string
+	added         map[string]struct{}
 	// personLocks holds one lock per person being tracked or untracked.
 	personLocksMu sync.Mutex
 	personLocks   map[string]*personLock
@@ -141,6 +145,8 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, *SignalEvent), 
 	if logger == nil {
 		logger = printLogger{}
 	}
+	index := newMemoryIndex()
+	index.warn = func(message string) { logger.Warn(message) }
 	return &SignalsReceiver{
 		transmitter: strings.TrimRight(transmitter, "/"),
 		tls:         opt.TLS,
@@ -153,7 +159,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, *SignalEvent), 
 		maxEvents:   maxEvents,
 		log:         logger,
 		onEnd:       onEnd,
-		index:       newMemoryIndex(),
+		index:       index,
 		errs:        map[string]map[string]string{},
 		handlers:    map[string][]func(*SignalEvent){},
 		addSubjects: true,
@@ -208,6 +214,15 @@ func (r *SignalsReceiver) Track(session TrackedSession) {
 	unlock := r.lockPerson(session)
 	r.mu.Lock()
 	replaced, had := r.index.get(session.LocalID)
+	if session.CreatedAt == 0 {
+		// Tracking the same session again keeps when it began; anything
+		// else is a new sign-in.
+		if had && replaced.CreatedAt > 0 && replaced.Person == session.Person && normalEmail(replaced.Email) == normalEmail(session.Email) {
+			session.CreatedAt = replaced.CreatedAt
+		} else {
+			session.CreatedAt = float64(time.Now().UnixMilli())
+		}
+	}
 	r.index.add(session)
 	r.mu.Unlock()
 	r.subjectAdded(session)
@@ -223,10 +238,15 @@ func (r *SignalsReceiver) Track(session TrackedSession) {
 func (r *SignalsReceiver) Untrack(localID string) {
 	r.mu.Lock()
 	gone, had := r.index.get(localID)
-	r.mu.Unlock()
 	if !had {
+		// Nothing readable to end a subject for, but the slot (if any)
+		// still goes: a sign-out never fails on a sealing problem, and
+		// removing needs no decryption.
+		r.index.remove(localID)
+		r.mu.Unlock()
 		return
 	}
+	r.mu.Unlock()
 	// The removal, the check for the person's other sessions and the
 	// Remove Subject are one step under the person's lock, which Track's
 	// Add Subject takes too, so the transmitter's last word about a person
@@ -743,6 +763,14 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if !ok || len(events) == 0 {
 		return fail("validation", "the SET carries no events")
 	}
+	// An event ends only sessions created by its time (the earlier of its
+	// iat and its arrival) and a minute: a sign-in after it is not one it
+	// names.
+	notAfter := float64(time.Now().UnixMilli())
+	if iat, ok := AsFloat(payload["iat"]); ok && iat > 0 && iat*1000 < notAfter {
+		notAfter = iat * 1000
+	}
+	notAfter += revocationSkewMs
 	for eventType, eventBody := range events {
 		subjectSource := payload["sub_id"]
 		if subjectSource == nil {
@@ -751,7 +779,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}
 		}
 		subject := SubjectOf(subjectSource, issuer)
-		sessions := r.sessionsFor(eventType, subject)
+		sessions := r.createdBy(r.sessionsFor(eventType, subject), notAfter)
 		ends := containsString(r.endOn, eventType) && len(sessions) > 0
 		event := &SignalEvent{
 			Type:     eventType,
@@ -769,29 +797,52 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			event.Txn = ""
 		}
 		if ends {
+			// The library's own removals first, so that a callback that
+			// throws cannot leave the sessions tracked; then the
+			// application's callback, which finds them already removed. A
+			// callback that throws is logged, and the SET is still
+			// acknowledged.
+			if r.beforeEndHook != nil {
+				r.beforeEndHook()
+			}
+			var gone []TrackedSession
+			var ended []string
+			r.mu.Lock()
+			for _, localID := range sessions {
+				session, ok := r.index.get(localID)
+				if !ok {
+					// No longer tracked (untracked meanwhile, or a
+					// slot that does not open, which goes): not one
+					// this event ended.
+					r.index.remove(localID)
+					continue
+				}
+				if session.CreatedAt > notAfter {
+					// Tracked again since the cut-off was checked: a
+					// sign-in after the event, which it does not end.
+					continue
+				}
+				gone = append(gone, session)
+				r.index.remove(localID)
+				ended = append(ended, localID)
+			}
+			r.mu.Unlock()
+			sessions = ended
+			event.Sessions = ended
+			event.Ended = len(ended) > 0
+			for _, session := range gone {
+				r.subjectGone(session)
+			}
+		}
+		if event.Ended {
 			func() {
 				defer func() {
 					if recovered := recover(); recovered != nil {
 						r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", eventType, jti, recovered))
-						event.Ended = false
 					}
 				}()
 				r.onEnd(sessions, event)
 			}()
-			if event.Ended {
-				var gone []TrackedSession
-				r.mu.Lock()
-				for _, localID := range sessions {
-					if session, ok := r.index.get(localID); ok {
-						gone = append(gone, session)
-					}
-					r.index.remove(localID)
-				}
-				r.mu.Unlock()
-				for _, session := range gone {
-					r.subjectGone(session)
-				}
-			}
 		}
 		r.mu.Lock()
 		handlers := append([]func(*SignalEvent){}, r.handlers[eventType]...)
@@ -1022,8 +1073,17 @@ func (r *SignalsReceiver) subjectGone(session TrackedSession) {
 		r.mu.Unlock()
 		return
 	}
-	for _, other := range r.index.snapshot() {
-		if subjectKey(r.subjectOfSession(other)) == key {
+	// Another session still names this subject: look among the sessions
+	// filed under it, not through the whole table.
+	var others []string
+	if subject["format"] == "iss_sub" {
+		others = r.index.byPerson(subject["sub"])
+	} else {
+		others = r.index.byEmail(subject["email"])
+	}
+	for _, localID := range others {
+		other, ok := r.index.get(localID)
+		if ok && subjectKey(r.subjectOfSession(other)) == key {
 			r.mu.Unlock()
 			return
 		}
@@ -1132,11 +1192,12 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if subject["idp_session"] != "" {
-		found := r.index.byIDP(subject["idp_session"])
-		if len(found) > 0 || eventType == EventSessionRevoked {
-			return found
-		}
+	// Only session-revoked is about one provider session. Every other
+	// event (account disabled, credential compromise, ...) is about the
+	// person, so it ends all of their sessions even when the subject also
+	// names one session.
+	if eventType == EventSessionRevoked && subject["idp_session"] != "" {
+		return r.index.byIDP(subject["idp_session"])
 	}
 	if subject["person"] != "" {
 		return r.index.byPerson(subject["person"])
@@ -1144,7 +1205,60 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 	if subject["email"] != "" {
 		return r.index.byEmail(subject["email"])
 	}
+	if subject["idp_session"] != "" {
+		// An account-wide event that names only a provider session ends
+		// every session of the people who own the sessions filed under
+		// it; only when no owner is known, the sessions of that sid.
+		found := r.index.byIDP(subject["idp_session"])
+		seen := map[string]bool{}
+		var all []string
+		for _, localID := range found {
+			owner, ok := r.index.get(localID)
+			if !ok {
+				continue
+			}
+			var theirs []string
+			if owner.Person != "" {
+				theirs = r.index.byPerson(owner.Person)
+			} else if owner.Email != "" {
+				theirs = r.index.byEmail(owner.Email)
+			}
+			for _, id := range theirs {
+				if !seen[id] {
+					seen[id] = true
+					all = append(all, id)
+				}
+			}
+		}
+		for _, id := range found {
+			if !seen[id] {
+				seen[id] = true
+				all = append(all, id)
+			}
+		}
+		return all
+	}
 	return nil
+}
+
+// revocationSkewMs is how long after an event's time a session may have
+// been created and still be one the event ends.
+const revocationSkewMs = 60000.0
+
+// createdBy keeps the sessions created at or before notAfter (Unix
+// milliseconds); one whose creation time is not known is kept.
+func (r *SignalsReceiver) createdBy(localIDs []string, notAfter float64) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, localID := range localIDs {
+		session, ok := r.index.get(localID)
+		if ok && session.CreatedAt > notAfter {
+			continue
+		}
+		out = append(out, localID)
+	}
+	return out
 }
 
 // Stream is a copy of the poll stream, once Start has found or created it.
