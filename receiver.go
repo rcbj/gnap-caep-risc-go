@@ -86,7 +86,8 @@ type SignalsReceiver struct {
 	events      []string
 	endOn       []string
 	// beforeEndHook runs between finding an event's sessions and removing
-	// them; a test sets it.
+	// them. Only tests set it, and only before calling PollOnce, so it is
+	// read without the lock.
 	beforeEndHook func()
 	description   string
 	interval      int
