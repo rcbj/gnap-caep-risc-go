@@ -85,29 +85,32 @@ type SignalsReceiver struct {
 	onUnauth    func(SSFRequest)
 	events      []string
 	endOn       []string
-	description string
-	interval    int
-	maxEvents   int
-	log         Logger
-	onEnd       func([]string, *SignalEvent)
-	index       *memoryIndex
-	config      map[string]any
-	keys        []map[string]any
-	keysAt      float64
-	running     bool
-	ack         []string
-	errs        map[string]map[string]string
-	handlers    map[string][]func(*SignalEvent)
-	mu          sync.Mutex
-	gate        sync.Mutex
-	flight      *pollFlight
-	stopCh      chan struct{}
-	doneCh      chan struct{}
-	stopOnce    sync.Once
-	addSubjects bool
-	policy      pepEvents
-	pepStream   string
-	added       map[string]struct{}
+	// beforeEndHook runs between finding an event's sessions and removing
+	// them; a test sets it.
+	beforeEndHook func()
+	description   string
+	interval      int
+	maxEvents     int
+	log           Logger
+	onEnd         func([]string, *SignalEvent)
+	index         *memoryIndex
+	config        map[string]any
+	keys          []map[string]any
+	keysAt        float64
+	running       bool
+	ack           []string
+	errs          map[string]map[string]string
+	handlers      map[string][]func(*SignalEvent)
+	mu            sync.Mutex
+	gate          sync.Mutex
+	flight        *pollFlight
+	stopCh        chan struct{}
+	doneCh        chan struct{}
+	stopOnce      sync.Once
+	addSubjects   bool
+	policy        pepEvents
+	pepStream     string
+	added         map[string]struct{}
 	// personLocks holds one lock per person being tracked or untracked.
 	personLocksMu sync.Mutex
 	personLocks   map[string]*personLock
@@ -798,28 +801,39 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			// application's callback, which finds them already removed. A
 			// callback that throws is logged, and the SET is still
 			// acknowledged.
+			if r.beforeEndHook != nil {
+				r.beforeEndHook()
+			}
 			var gone []TrackedSession
 			var ended []string
 			r.mu.Lock()
 			for _, localID := range sessions {
 				session, ok := r.index.get(localID)
-				if ok && session.CreatedAt > notAfter {
+				if !ok {
+					// No longer tracked (untracked meanwhile, or a
+					// slot that does not open, which goes): not one
+					// this event ended.
+					r.index.remove(localID)
+					continue
+				}
+				if session.CreatedAt > notAfter {
 					// Tracked again since the cut-off was checked: a
 					// sign-in after the event, which it does not end.
 					continue
 				}
-				if ok {
-					gone = append(gone, session)
-				}
+				gone = append(gone, session)
 				r.index.remove(localID)
 				ended = append(ended, localID)
 			}
 			r.mu.Unlock()
 			sessions = ended
 			event.Sessions = ended
+			event.Ended = len(ended) > 0
 			for _, session := range gone {
 				r.subjectGone(session)
 			}
+		}
+		if event.Ended {
 			func() {
 				defer func() {
 					if recovered := recover(); recovered != nil {

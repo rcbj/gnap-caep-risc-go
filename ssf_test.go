@@ -624,3 +624,50 @@ func TestDeliveredEventEndsOnlySessionsCreatedBeforeIt(t *testing.T) {
 		t.Fatal("the session created after the event is no longer tracked")
 	}
 }
+
+// Between finding an event's sessions and removing them, a session tracked
+// again after the cut-off is kept, and one untracked is not reported; with
+// nothing ended the callback is not called and the event is not Ended.
+func TestEndSessionsChecksAgainUnderTheLock(t *testing.T) {
+	state := startTransmitter(t)
+	var mu sync.Mutex
+	calls := 0
+	receiver, err := NewSignalsReceiver(state.base, func([]string, *SignalEvent) {
+		mu.Lock()
+		calls++
+		mu.Unlock()
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	var seen []*SignalEvent
+	receiver.On("*", func(event *SignalEvent) { seen = append(seen, event) })
+	earlier := float64(time.Now().Add(-20 * time.Minute).UnixMilli())
+	receiver.Track(TrackedSession{LocalID: "L-a", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.Track(TrackedSession{LocalID: "L-b", Person: "urn:uuid:alice", CreatedAt: earlier})
+	receiver.beforeEndHook = func() {
+		receiver.Track(TrackedSession{LocalID: "L-a", Person: "urn:uuid:alice", CreatedAt: float64(time.Now().UnixMilli())})
+		receiver.Untrack("L-b")
+	}
+	state.deliverAt(time.Now().Add(-10*time.Minute).Unix(), EventAccountDisabled,
+		map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	if _, err := receiver.PollOnce(); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if calls != 0 || len(seen) != 1 || seen[0].Ended || len(seen[0].Sessions) != 0 {
+		t.Fatalf("calls %d, seen %d, event %+v", calls, len(seen), seen)
+	}
+	if _, ok := receiver.index.get("L-a"); !ok {
+		t.Fatal("the session tracked again after the cut-off was ended")
+	}
+}

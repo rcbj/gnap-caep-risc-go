@@ -22,7 +22,7 @@ func signedIn(d *demoServer, names ...string) map[string]string {
 	defer d.mu.Unlock()
 	for _, name := range names {
 		d.sessions["local-"+name] = sessionRecord{
-			person: &gnap.Person{Sub: "urn:uuid:" + name, Email: name + "@example.com"},
+			person: &gnap.Person{Sub: "urn:uuid:" + name, Email: name + "@example.com", EmailVerified: true},
 			grant:  &gnap.Grant{GrantID: "grant-" + name},
 		}
 		cookies[name] = d.seal(map[string]any{"id": "local-" + name})
@@ -196,5 +196,19 @@ func TestA401DropsTheReceiversCachedGrant(t *testing.T) {
 	d.dropReceiverGrant()
 	if d.ssfGrant != nil {
 		t.Fatal("the grant came back")
+	}
+}
+
+// An event's address does not name a demo session whose address was not
+// verified.
+func TestConcurrencyRevocationByAnUnverifiedEmailLeavesTheSession(t *testing.T) {
+	d := newDemo("", false, "3000")
+	signedIn(d, "alice", "bob")
+	d.mu.Lock()
+	d.sessions["local-bob"].person.EmailVerified = false
+	d.mu.Unlock()
+	d.remember(revoked(map[string]string{"email": "bob@example.com"}))
+	if !present(d, "bob") {
+		t.Fatal("an unverified address signed bob out")
 	}
 }
