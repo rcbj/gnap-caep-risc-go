@@ -769,29 +769,31 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			event.Txn = ""
 		}
 		if ends {
+			// The library's own removals first, so that a callback that
+			// throws cannot leave the sessions tracked; then the
+			// application's callback, which finds them already removed. A
+			// callback that throws is logged, and the SET is still
+			// acknowledged.
+			var gone []TrackedSession
+			r.mu.Lock()
+			for _, localID := range sessions {
+				if session, ok := r.index.get(localID); ok {
+					gone = append(gone, session)
+				}
+				r.index.remove(localID)
+			}
+			r.mu.Unlock()
+			for _, session := range gone {
+				r.subjectGone(session)
+			}
 			func() {
 				defer func() {
 					if recovered := recover(); recovered != nil {
 						r.log.Error(fmt.Sprintf("ssf: onEndSessions threw for %s (SET %s is still acknowledged): %v", eventType, jti, recovered))
-						event.Ended = false
 					}
 				}()
 				r.onEnd(sessions, event)
 			}()
-			if event.Ended {
-				var gone []TrackedSession
-				r.mu.Lock()
-				for _, localID := range sessions {
-					if session, ok := r.index.get(localID); ok {
-						gone = append(gone, session)
-					}
-					r.index.remove(localID)
-				}
-				r.mu.Unlock()
-				for _, session := range gone {
-					r.subjectGone(session)
-				}
-			}
 		}
 		r.mu.Lock()
 		handlers := append([]func(*SignalEvent){}, r.handlers[eventType]...)

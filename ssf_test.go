@@ -515,3 +515,61 @@ func TestWithoutOnUnauthorizedA401IsAFailedPoll(t *testing.T) {
 		t.Fatalf("err %v", err)
 	}
 }
+
+// The library's own removals run before the application's callback, which
+// finds the sessions already gone; a callback that throws is logged, the
+// sessions stay removed, and the SET is acknowledged.
+func TestEndSessionsRemovesBeforeTheCallbackAndSurvivesAPanic(t *testing.T) {
+	state := startTransmitter(t)
+	var receiver *SignalsReceiver
+	var stillTracked []bool
+	receiver, err := NewSignalsReceiver(state.base, func(ids []string, _ *SignalEvent) {
+		for _, id := range ids {
+			receiver.mu.Lock()
+			_, held := receiver.index.get(id)
+			receiver.mu.Unlock()
+			stillTracked = append(stillTracked, held)
+		}
+		panic("the application's callback failed")
+	}, ReceiverOpt{
+		Headers:        func(SSFRequest) map[string]string { return map[string]string{"authorization": "GNAP app-token"} },
+		PollIntervalMs: 60000,
+		Log:            quietLog{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := receiver.Start(); err != nil {
+		t.Fatal(err)
+	}
+	receiver.Stop()
+	receiver.Track(TrackedSession{LocalID: "L-a1", Person: "urn:uuid:alice", IDPSession: "IDP-A1"})
+	receiver.Track(TrackedSession{LocalID: "L-a2", Person: "urn:uuid:alice", IDPSession: "IDP-A2"})
+	jti := state.deliver(EventAccountDisabled, map[string]any{"format": "iss_sub", "iss": state.base, "sub": "urn:uuid:alice"}, nil, ssfKey)
+	for i := 0; i < 2; i++ {
+		if _, err := receiver.PollOnce(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(stillTracked) != 2 || stillTracked[0] || stillTracked[1] {
+		t.Fatalf("the callback ran before the removals: %v", stillTracked)
+	}
+	for _, id := range []string{"L-a1", "L-a2"} {
+		receiver.mu.Lock()
+		_, held := receiver.index.get(id)
+		receiver.mu.Unlock()
+		if held {
+			t.Fatalf("%s is still tracked after the callback threw", id)
+		}
+	}
+	state.mu.Lock()
+	acked := append([]string{}, state.acked...)
+	state.mu.Unlock()
+	found := false
+	for _, one := range acked {
+		found = found || one == jti
+	}
+	if !found {
+		t.Fatal("the SET was not acknowledged after the callback threw")
+	}
+}

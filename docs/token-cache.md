@@ -63,3 +63,10 @@ white space removed and in lower case (`" Alice@Example.com"` and
 Only CAEP `session-revoked` is narrowed to the provider session its subject
 names. Every other event ends all of the person's sessions, even when its
 subject also names one session.
+
+When an event ends sessions, the receiver's own removals (its tracked
+sessions, and the subjects it no longer needs) run first, and then the
+application's `onEndSessions` callback, which finds them already removed. A
+callback that panics is logged, and the SET is still acknowledged. Those
+removals are in this process's memory and cannot fail, so a SET is never
+left unacknowledged for that reason.
