@@ -758,6 +758,10 @@ func isSubject(person *gnap.Person, subject map[string]string) bool {
 	if sub := subject["person"]; sub != "" && sub == person.Sub {
 		return true
 	}
+	if !person.EmailVerified {
+		// An address is matched only when it was verified.
+		return false
+	}
 	email := strings.ToLower(strings.TrimSpace(subject["email"]))
 	return email != "" && email == strings.ToLower(strings.TrimSpace(person.Email))
 }

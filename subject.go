@@ -19,6 +19,9 @@ type Person struct {
 	Iss               string
 	Uid               *string
 	Email             string
+	// EmailVerified says the claims carry email_verified true; only then
+	// is Email used to find the person's sessions.
+	EmailVerified     bool
 	Name              string
 	PreferredUsername string
 	Sid               string
@@ -241,6 +244,9 @@ func PersonFrom(subject any, check IDCheck) (*Person, error) {
 	person := &Person{Sub: sub, Claims: claims, AssertionVerified: verified, Iss: iss, Uid: uid}
 	if email, ok := claims["email"].(string); ok {
 		person.Email = email
+	}
+	if verified, ok := claims["email_verified"].(bool); ok && verified {
+		person.EmailVerified = true
 	}
 	if name, ok := claims["name"].(string); ok {
 		person.Name = name

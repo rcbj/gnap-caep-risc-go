@@ -37,7 +37,11 @@ type Grant struct {
 
 // Pending is a grant whose browser interaction has not finished.
 type Pending struct {
-	ID                string
+	// ID is the handle to keep for FinishRedirect: an independent random
+	// value.
+	ID string
+	// ClientNonce and ServerNonce are kept for compatibility and are empty
+	// in a Pending the client returns: the nonces stay inside the client.
 	ClientNonce       string
 	ServerNonce       string
 	HashMethod        string
@@ -72,12 +76,16 @@ type Client struct {
 	subIDs     []string
 	assertions []string
 	jwks       []map[string]any
-	pending    map[string]*Pending
-	order      []string
-	used       map[string]struct{}
-	usedOrder  []string
-	embedded   embeddedPEP
-	revoked    []string
+	// pending is the grants whose interaction has not finished, sealed
+	// (pending_seal.go) and keyed by slot; order is their slots, oldest
+	// first.
+	pending   map[string]sealedPending
+	sealer    *pendingSealer
+	order     []string
+	used      map[string]struct{}
+	usedOrder []string
+	embedded  embeddedPEP
+	revoked   []string
 	// rotations holds one lock per grant being rotated right now, keyed by
 	// its manage URI, so concurrent Rotate or EnsureFresh calls on one
 	// grant rotate it once and share the result.
@@ -108,7 +116,7 @@ func New(cfg *Config) (*Client, error) {
 		Config:     cfg,
 		subIDs:     append([]string{}, cfg.SubIDFormats...),
 		assertions: append([]string{}, cfg.AssertionFormats...),
-		pending:    map[string]*Pending{},
+		pending:    map[string]sealedPending{},
 		used:       map[string]struct{}{},
 		embedded:   cfg.embedded,
 	}
@@ -543,9 +551,17 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 	if cont.Wait != nil {
 		wait = *cont.Wait
 	}
+	// The pending id is what the application keeps (in a cookie or a URL)
+	// and gives back to FinishRedirect. It is an independent random value,
+	// never the client nonce, which is an input of the interaction-finish
+	// hash and stays sealed in the pending table.
+	idBytes := make([]byte, 32)
+	if _, err := rand.Read(idBytes); err != nil {
+		return nil, failCause("protocol", err.Error(), err)
+	}
 	now := float64(time.Now().UnixMilli())
 	pending := &Pending{
-		ID:                clientNonce,
+		ID:                B64URL(idBytes),
 		ClientNonce:       clientNonce,
 		ServerNonce:       finish,
 		HashMethod:        "sha-256",
@@ -558,69 +574,176 @@ func (c *Client) rememberPending(answer map[string]any, clientNonce string, cont
 	}
 	c.mu.Lock()
 	pending.InstanceID = c.instanceID
+	sealer, err := c.sealerLocked()
+	if err != nil {
+		c.mu.Unlock()
+		return nil, failCause("config", "the pending grant table could not be keyed: "+err.Error(), err)
+	}
+	slot := sealer.slot(pending.ID)
+	entry, err := sealer.seal(slot, pending)
+	if err != nil {
+		c.mu.Unlock()
+		return nil, failCause("config", "the pending grant could not be sealed: "+err.Error(), err)
+	}
 	c.sweepLocked(now)
-	c.pending[pending.ID] = pending
-	c.order = append(c.order, pending.ID)
+	if old, exists := c.pending[slot]; exists {
+		old.destroy()
+	} else {
+		c.order = append(c.order, slot)
+	}
+	c.pending[slot] = entry
 	for len(c.pending) > 1000 && len(c.order) > 0 {
+		if old, ok := c.pending[c.order[0]]; ok {
+			old.destroy()
+		}
 		delete(c.pending, c.order[0])
 		c.order = c.order[1:]
 	}
 	c.mu.Unlock()
-	return pending, nil
+	// What the application is given carries neither nonce: they live only
+	// in the sealed table.
+	given := *pending
+	given.ClientNonce, given.ServerNonce = "", ""
+	return &given, nil
+}
+
+// sealerLocked is the pending table's keys, made on first use. c.mu is held.
+func (c *Client) sealerLocked() (*pendingSealer, error) {
+	if c.sealer == nil {
+		sealer, err := newPendingSealer()
+		if err != nil {
+			return nil, err
+		}
+		c.sealer = sealer
+		if c.pending == nil {
+			c.pending = map[string]sealedPending{}
+		}
+		if c.used == nil {
+			c.used = map[string]struct{}{}
+		}
+	}
+	return c.sealer, nil
 }
 
 func (c *Client) sweepLocked(now float64) {
 	cutoff := now - c.Config.TransactionTTLSec*1000
 	var kept []string
-	for _, id := range c.order {
-		pending := c.pending[id]
-		if pending == nil {
+	for _, slot := range c.order {
+		entry, ok := c.pending[slot]
+		if !ok {
 			continue
 		}
-		if pending.CreatedAt < cutoff {
-			delete(c.pending, id)
+		if entry.pending.CreatedAt < cutoff {
+			entry.destroy()
+			delete(c.pending, slot)
 			continue
 		}
-		kept = append(kept, id)
+		kept = append(kept, slot)
 	}
 	c.order = kept
 }
 
+// dropLocked removes one pending grant. c.mu is held.
+func (c *Client) dropLocked(slot string) {
+	if entry, ok := c.pending[slot]; ok {
+		entry.destroy()
+		delete(c.pending, slot)
+	}
+}
+
 func (c *Client) match(digest, interactRef string, allowed []string, useAllow bool) (*Pending, error) {
+	// The candidates are copied under the lock and opened outside it, so a
+	// finish that names no pending id (and so tries every entry) does not
+	// hold the table while it decrypts. The one that matches is then taken
+	// under the lock, and only if it is still the same entry: of two
+	// deliveries of one finish, exactly one takes it.
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if _, seen := c.used[digest]; seen {
+		c.mu.Unlock()
 		return nil, fail("validation", "this interaction finish was already used")
 	}
+	sealer, err := c.sealerLocked()
+	if err != nil {
+		c.mu.Unlock()
+		return nil, failCause("config", "the pending grant table could not be keyed: "+err.Error(), err)
+	}
+	type candidate struct {
+		slot  string
+		entry sealedPending
+	}
+	var candidates []candidate
+	if useAllow {
+		for _, id := range allowed {
+			slot := sealer.slot(id)
+			if entry, ok := c.pending[slot]; ok {
+				candidates = append(candidates, candidate{slot, entry})
+			}
+		}
+	} else {
+		candidates = make([]candidate, 0, len(c.pending))
+		for slot, entry := range c.pending {
+			candidates = append(candidates, candidate{slot, entry})
+		}
+	}
+	c.mu.Unlock()
 	now := float64(time.Now().UnixMilli())
-	for _, pending := range c.pending {
-		if useAllow && !containsString(allowed, pending.ID) {
+	for _, cand := range candidates {
+		pending, err := sealer.open(cand.slot, cand.entry)
+		if err != nil {
+			c.dropIfSame(cand.slot, cand.entry)
 			continue
 		}
 		expected := InteractionHash(pending.ClientNonce, pending.ServerNonce, interactRef, pending.GrantEndpoint)
 		if !HashEqual(digest, expected) {
 			continue
 		}
+		c.mu.Lock()
+		if _, seen := c.used[digest]; seen {
+			c.mu.Unlock()
+			return nil, fail("validation", "this interaction finish was already used")
+		}
+		current, still := c.pending[cand.slot]
+		if !still || !sameEntry(current, cand.entry) {
+			c.mu.Unlock()
+			continue
+		}
 		if now-pending.CreatedAt > c.Config.TransactionTTLSec*1000 {
-			delete(c.pending, pending.ID)
+			c.dropLocked(cand.slot)
+			c.mu.Unlock()
 			return nil, &Error{Code: "validation", Msg: "the approval took too long; start again", Context: pending.Context}
 		}
 		// Take the pending grant and record the finish in this same step,
 		// under the lock: a second delivery of this finish, however close
 		// behind, finds it used and never continues the grant again.
-		delete(c.pending, pending.ID)
+		c.dropLocked(cand.slot)
 		c.used[digest] = struct{}{}
 		c.usedOrder = append(c.usedOrder, digest)
 		if len(c.usedOrder) > 1000 {
 			delete(c.used, c.usedOrder[0])
 			c.usedOrder = c.usedOrder[1:]
 		}
+		c.mu.Unlock()
 		return pending, nil
 	}
 	if useAllow {
 		return nil, fail("validation", "this finish is not a sign-in this browser started")
 	}
 	return nil, fail("validation", "the interaction hash matches no grant in progress")
+}
+
+// sameEntry says whether two table entries are the one sealed value.
+func sameEntry(a, b sealedPending) bool {
+	return len(a.box) > 0 && len(a.box) == len(b.box) && &a.box[0] == &b.box[0]
+}
+
+// dropIfSame removes an entry that did not open, unless it was replaced
+// meanwhile.
+func (c *Client) dropIfSame(slot string, entry sealedPending) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if current, ok := c.pending[slot]; ok && sameEntry(current, entry) {
+		c.dropLocked(slot)
+	}
 }
 
 // finish continues a pending grant that match has already taken.
