@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type quietLog struct{}
@@ -115,7 +116,7 @@ func (s *txState) deliver(eventType string, subID map[string]any, extra map[stri
 		key = ssfKey
 	}
 	token := signJWS(map[string]any{"alg": "RS256", "kid": "k1", "typ": "secevent+jwt"}, map[string]any{
-		"iss": s.base, "aud": "my-app", "jti": jti, "iat": 1, "sub_id": subID, "events": map[string]any{eventType: body},
+		"iss": s.base, "aud": "my-app", "jti": jti, "iat": time.Now().Unix(), "sub_id": subID, "events": map[string]any{eventType: body},
 	}, key)
 	s.mu.Lock()
 	s.queue = append(s.queue, txItem{jti, token})

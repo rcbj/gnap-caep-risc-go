@@ -6,6 +6,7 @@ package gnap
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 )
@@ -17,6 +18,10 @@ type TrackedSession struct {
 	Email      string
 	IDPSession string
 	ExpiresAt  *float64
+	// CreatedAt is when the session was first tracked (Unix
+	// milliseconds), set by Track when left 0; an event ends only sessions
+	// created by its time. 0 is not known, and counts as created before.
+	CreatedAt float64
 }
 
 // TrackedFromPerson copies the identifiers a grant subject can be found by.
@@ -46,6 +51,8 @@ type indexEntry struct {
 }
 
 type memoryIndex struct {
+	// warn reports a session that could not be held; nil says nothing.
+	warn     func(string)
 	sealer   *pendingSealer
 	sessions map[string]*indexEntry
 	lookups  map[string]map[string]struct{}
@@ -119,8 +126,15 @@ func (m *memoryIndex) add(session TrackedSession) {
 		}
 	}
 	session.Email = normalEmail(session.Email)
+	if session.ExpiresAt != nil && (math.IsNaN(*session.ExpiresAt) || math.IsInf(*session.ExpiresAt, 0)) {
+		// Not a time: the session does not expire, as with nil.
+		session.ExpiresAt = nil
+	}
 	plain, err := json.Marshal(session)
 	if err != nil {
+		if m.warn != nil {
+			m.warn("ssf: a tracked session could not be held: " + err.Error())
+		}
 		return
 	}
 	box, err := m.sealer.sealIn(sessionNamespace, slot, plain)

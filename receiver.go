@@ -141,6 +141,8 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, *SignalEvent), 
 	if logger == nil {
 		logger = printLogger{}
 	}
+	index := newMemoryIndex()
+	index.warn = func(message string) { logger.Warn(message) }
 	return &SignalsReceiver{
 		transmitter: strings.TrimRight(transmitter, "/"),
 		tls:         opt.TLS,
@@ -153,7 +155,7 @@ func NewSignalsReceiver(transmitter string, onEnd func([]string, *SignalEvent), 
 		maxEvents:   maxEvents,
 		log:         logger,
 		onEnd:       onEnd,
-		index:       newMemoryIndex(),
+		index:       index,
 		errs:        map[string]map[string]string{},
 		handlers:    map[string][]func(*SignalEvent){},
 		addSubjects: true,
@@ -208,6 +210,15 @@ func (r *SignalsReceiver) Track(session TrackedSession) {
 	unlock := r.lockPerson(session)
 	r.mu.Lock()
 	replaced, had := r.index.get(session.LocalID)
+	if session.CreatedAt == 0 {
+		// Tracking the same session again keeps when it began; anything
+		// else is a new sign-in.
+		if had && replaced.CreatedAt > 0 && replaced.Person == session.Person && normalEmail(replaced.Email) == normalEmail(session.Email) {
+			session.CreatedAt = replaced.CreatedAt
+		} else {
+			session.CreatedAt = float64(time.Now().UnixMilli())
+		}
+	}
 	r.index.add(session)
 	r.mu.Unlock()
 	r.subjectAdded(session)
@@ -748,6 +759,14 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 	if !ok || len(events) == 0 {
 		return fail("validation", "the SET carries no events")
 	}
+	// An event ends only sessions created by its time (the earlier of its
+	// iat and its arrival) and a minute: a sign-in after it is not one it
+	// names.
+	notAfter := float64(time.Now().UnixMilli())
+	if iat, ok := AsFloat(payload["iat"]); ok && iat > 0 && iat*1000 < notAfter {
+		notAfter = iat * 1000
+	}
+	notAfter += revocationSkewMs
 	for eventType, eventBody := range events {
 		subjectSource := payload["sub_id"]
 		if subjectSource == nil {
@@ -756,7 +775,7 @@ func (r *SignalsReceiver) handle(jti, token string) error {
 			}
 		}
 		subject := SubjectOf(subjectSource, issuer)
-		sessions := r.sessionsFor(eventType, subject)
+		sessions := r.createdBy(r.sessionsFor(eventType, subject), notAfter)
 		ends := containsString(r.endOn, eventType) && len(sessions) > 0
 		event := &SignalEvent{
 			Type:     eventType,
@@ -1162,9 +1181,59 @@ func (r *SignalsReceiver) sessionsFor(eventType string, subject map[string]strin
 		return r.index.byEmail(subject["email"])
 	}
 	if subject["idp_session"] != "" {
-		return r.index.byIDP(subject["idp_session"])
+		// An account-wide event that names only a provider session ends
+		// every session of the people who own the sessions filed under
+		// it; only when no owner is known, the sessions of that sid.
+		found := r.index.byIDP(subject["idp_session"])
+		seen := map[string]bool{}
+		var all []string
+		for _, localID := range found {
+			owner, ok := r.index.get(localID)
+			if !ok {
+				continue
+			}
+			var theirs []string
+			if owner.Person != "" {
+				theirs = r.index.byPerson(owner.Person)
+			} else if owner.Email != "" {
+				theirs = r.index.byEmail(owner.Email)
+			}
+			for _, id := range theirs {
+				if !seen[id] {
+					seen[id] = true
+					all = append(all, id)
+				}
+			}
+		}
+		for _, id := range found {
+			if !seen[id] {
+				seen[id] = true
+				all = append(all, id)
+			}
+		}
+		return all
 	}
 	return nil
+}
+
+// revocationSkewMs is how long after an event's time a session may have
+// been created and still be one the event ends.
+const revocationSkewMs = 60000.0
+
+// createdBy keeps the sessions created at or before notAfter (Unix
+// milliseconds); one whose creation time is not known is kept.
+func (r *SignalsReceiver) createdBy(localIDs []string, notAfter float64) []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var out []string
+	for _, localID := range localIDs {
+		session, ok := r.index.get(localID)
+		if ok && session.CreatedAt > notAfter {
+			continue
+		}
+		out = append(out, localID)
+	}
+	return out
 }
 
 // Stream is a copy of the poll stream, once Start has found or created it.

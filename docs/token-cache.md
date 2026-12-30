@@ -75,3 +75,14 @@ An application's own sign-out (`Untrack`) never fails on a sealing
 problem: a tracked session whose sealed record does not open is still
 removed, with its lookups, without being decrypted. The receiver keeps no
 retry list, so there is no retry bound or budget to apply.
+
+An account-wide event (anything but CAEP `session-revoked`) whose subject
+names only a provider session ends every session of the person who owns the
+sessions tracked under it; only when no owner is known does it end just
+that provider session's sessions.
+
+An event ends only sessions tracked no later than a minute after the
+earlier of its `iat` and its arrival: a sign-in after the event is not one
+it names. `Track` records `CreatedAt` when it is left 0 (tracking the same
+session again keeps it); a session whose creation time is not known counts
+as created before. A non-finite `ExpiresAt` is held as no expiry.

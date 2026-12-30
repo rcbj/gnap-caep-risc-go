@@ -6,6 +6,7 @@ package gnap
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"reflect"
 	"runtime"
 	"sort"
@@ -404,5 +405,64 @@ func TestUntrackRemovesASessionThatDoesNotOpen(t *testing.T) {
 	r.Untrack("a1")
 	if _, held := r.index.sessions[slot]; held || len(r.index.lookups) != 0 {
 		t.Fatal("a session that did not open was kept")
+	}
+}
+
+// An account-wide event whose subject names only a provider session ends
+// every session of the person who owns it; with no owner known, only that
+// sid's sessions; session-revoked still ends only the one session.
+func TestAccountEventNamingOnlyASidEndsThePerson(t *testing.T) {
+	r := &SignalsReceiver{index: newMemoryIndex()}
+	r.index.add(TrackedSession{LocalID: "a1", Person: "alice", IDPSession: "s1"})
+	r.index.add(TrackedSession{LocalID: "a2", Person: "alice", IDPSession: "s2"})
+	r.index.add(TrackedSession{LocalID: "n1", IDPSession: "s9"})
+	r.index.add(TrackedSession{LocalID: "b1", Person: "bob", IDPSession: "s3"})
+	cases := []struct {
+		event string
+		sid   string
+		want  string
+	}{
+		{EventAccountDisabled, "s1", "a1,a2"},
+		{EventCredentialCompromise, "s2", "a1,a2"},
+		{EventAccountDisabled, "s9", "n1"},
+		{EventSessionRevoked, "s1", "a1"},
+	}
+	for _, tc := range cases {
+		got := r.sessionsFor(tc.event, map[string]string{"idp_session": tc.sid})
+		sort.Strings(got)
+		if strings.Join(got, ",") != tc.want {
+			t.Errorf("%s %s: got %v, want %s", tc.event, tc.sid, got, tc.want)
+		}
+	}
+}
+
+// An event ends only sessions created by its time and a minute: one
+// created 30 s after is ended, 120 s after is kept, an unknown time ended.
+func TestEventEndsOnlySessionsCreatedByIt(t *testing.T) {
+	r := &SignalsReceiver{index: newMemoryIndex()}
+	iat := float64(time.Now().Add(-10 * time.Minute).UnixMilli())
+	r.index.add(TrackedSession{LocalID: "early", Person: "alice", CreatedAt: iat + 30000})
+	r.index.add(TrackedSession{LocalID: "late", Person: "alice", CreatedAt: iat + 120000})
+	r.index.add(TrackedSession{LocalID: "unknown", Person: "alice"})
+	got := r.createdBy([]string{"early", "late", "unknown"}, iat+revocationSkewMs)
+	sort.Strings(got)
+	if strings.Join(got, ",") != "early,unknown" {
+		t.Fatalf("got %v, want early and unknown", got)
+	}
+}
+
+// A non-finite expiry is no expiry, and the session is held; one that
+// cannot be held is reported.
+func TestTrackedSessionWithANonFiniteExpiryIsHeld(t *testing.T) {
+	index := newMemoryIndex()
+	var warned []string
+	index.warn = func(m string) { warned = append(warned, m) }
+	inf := math.Inf(1)
+	index.add(TrackedSession{LocalID: "a1", Person: "alice", ExpiresAt: &inf})
+	if got, ok := index.get("a1"); !ok || got.ExpiresAt != nil {
+		t.Fatalf("a non-finite expiry was not held as none: %v %v", ok, got.ExpiresAt)
+	}
+	if len(warned) != 0 {
+		t.Fatalf("warned %v", warned)
 	}
 }

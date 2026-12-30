@@ -53,7 +53,7 @@ The live driver logs each sign-in request by a fixed label, never its URL, and p
 
 ## State the library keeps (#57)
 
-`docs/token-cache.md` is the one description. The library caches no grant. The pending table (`c.pending`, keyed by `pendingSealer.slot`, an HMAC of the pending id) holds each entry's id, nonces and continuation token sealed with AES-256-GCM under a random key made with the client (`pending_seal.go`); `match` opens each entry under the client's lock and drops one that does not open. `redact.go` gives every type holding a token or key `Format`/`String`/`GoString`; JSON is not redacted on purpose. `HardenProcess`/`LockMemory` (`hardening*.go`) are opt-in. `token_cache_test.go` holds it.
+`docs/token-cache.md` is the one description. The library caches no grant. The pending table (`c.pending`, keyed by `pendingSealer.slot`, an HMAC of the pending id, itself 32 random bytes and never the client nonce) holds each entry's nonces and continuation token sealed with AES-256-GCM under a random key made with the client (`pending_seal.go`); `Pending.Context` stays beside it by reference. The `Pending` returned to the application has empty `ClientNonce`/`ServerNonce`. `match` copies the candidates under the client's lock, opens them outside it, and takes the match under the lock only if it is still the same entry; one that does not open is dropped. The receiver's tracked sessions (`session.go`, `memoryIndex`) are sealed the same way and keyed, with their lookups, by HMAC. `redact.go` gives every type holding a token or key `Format`/`String`/`GoString`; JSON is not redacted on purpose. `HardenProcess`/`LockMemory` (`hardening*.go`) are opt-in. `token_cache_test.go` holds it.
 
 ## Signals
 
