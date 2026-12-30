@@ -223,10 +223,15 @@ func (r *SignalsReceiver) Track(session TrackedSession) {
 func (r *SignalsReceiver) Untrack(localID string) {
 	r.mu.Lock()
 	gone, had := r.index.get(localID)
-	r.mu.Unlock()
 	if !had {
+		// Nothing readable to end a subject for, but the slot (if any)
+		// still goes: a sign-out never fails on a sealing problem, and
+		// removing needs no decryption.
+		r.index.remove(localID)
+		r.mu.Unlock()
 		return
 	}
+	r.mu.Unlock()
 	// The removal, the check for the person's other sessions and the
 	// Remove Subject are one step under the person's lock, which Track's
 	// Add Subject takes too, so the transmitter's last word about a person

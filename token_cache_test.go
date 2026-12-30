@@ -393,3 +393,16 @@ func TestSessionIndexIsSealedAndHashed(t *testing.T) {
 		t.Fatal("an expired session was kept after a lookup")
 	}
 }
+
+// An application's sign-out never fails on a sealing problem: a session
+// whose sealed record does not open is still removed, with its lookups.
+func TestUntrackRemovesASessionThatDoesNotOpen(t *testing.T) {
+	r := &SignalsReceiver{index: newMemoryIndex(), log: quietLog{}}
+	r.index.add(TrackedSession{LocalID: "a1", Person: "alice"})
+	slot := r.index.slot("a1")
+	r.index.sessions[slot].box[len(r.index.sessions[slot].box)-1] ^= 1
+	r.Untrack("a1")
+	if _, held := r.index.sessions[slot]; held || len(r.index.lookups) != 0 {
+		t.Fatal("a session that did not open was kept")
+	}
+}

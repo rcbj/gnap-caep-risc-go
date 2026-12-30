@@ -70,3 +70,8 @@ application's `onEndSessions` callback, which finds them already removed. A
 callback that panics is logged, and the SET is still acknowledged. Those
 removals are in this process's memory and cannot fail, so a SET is never
 left unacknowledged for that reason.
+
+An application's own sign-out (`Untrack`) never fails on a sealing
+problem: a tracked session whose sealed record does not open is still
+removed, with its lookups, without being decrypted. The receiver keeps no
+retry list, so there is no retry bound or budget to apply.
